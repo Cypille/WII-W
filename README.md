@@ -1,4 +1,4 @@
-# WII W
+# WII W [NO PUBLIC RELEASE YET]
 
 A Linux PC launcher based on the recompiled Wii U System Menu (`rpxrecomp`), aiming to bring the full Wii U interface, applets, and HOME overlay to desktop.
 
