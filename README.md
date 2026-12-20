@@ -1,54 +1,60 @@
 # WII W
 
-> **A modern Wii U experience, running natively on Linux.**  
-> Static recompilation of the original Wii U System Menu using `rpxrecomp`, adapted to act as a PC/Steam game and application launcher.
+A Linux PC launcher based on the recompiled Wii U System Menu (`rpxrecomp`), aiming to bring the full Wii U interface, applets, and HOME overlay to desktop.
 
-![Status](https://img.shields.io/badge/Status-Work%20in%20Progress-orange)
-![Platform](https://img.shields.io/badge/Platform-Linux%20(Vulkan)-blue)
-![License](https://img.shields.io/badge/License-MIT-green)
+## Roadmap
 
-## What is that
+- [x] First image from the Wii U recomp
+- [x] First interactions with the system
+- [ ] Pass the system configuration *(in progress — initial setup bypassed, currently debugging `ErrEula: client version 3.` / account screen)*
+- [ ] Launch Wii U Menu
+- [ ] Interact with the Wii U Menu
+- [ ] Working applets (Mii Maker, System Apps...)
+- [ ] Computer's app integration on the menu (Games, Apps...)
+- [ ] Apps launch inside the Wii U menu, with original features like the HOME overlay
+- [ ] Adapted system apps (Settings have an impact, Wi-Fi working...)
+- [ ] Dedicated apps for WII W (Themes, Miiverse, Discord integration...)
 
-This project aims to run the **actual Wii U System Menu natively on Linux** (rendered via Vulkan), not through a traditional emulator like Cemu, but through static recompilation (`rpxrecomp`).
-
-The goal is to capture the charm, animations, and feel of 2010s Nintendo hardware while replacing the console's backend with a modern bridge capable of launching Steam games, native Linux apps, and emulators—powered by modern PC hardware, and maybe even to create an entire DE based on it! (but hey, one thing at a time lol)
-
-## Current Progress
+## Current Progress 
 
 The project is being built in clear milestones:
 
-- **Milestone 1 — Displayed & Navigable Menu** *(in progress)*
-  - [x] Booting the recompiled binary and initializing GX2 / Vulkan
-  - [x] Rendering initial frames
-  - [x] Fixed inverted `ACP` response vector
-  - [ ] Unblock `ACP` polling (`0x12d` / `0x12e`)
-  - [ ] Implement the minimal required subset of system services (`ACP`, `ACT`, `MCP`, `nn_save`, `sysapp`)
-  - [ ] Full controller navigation support
-- **Milestone 2 — PC / Steam Integration** *(planned)*
-  - [ ] Replace menu tiles with PC games and applications (custom icons and metadata)
-  - [ ] Reliable game launching (Steam, native executables) and clean return-to-menu flow
-- **Milestone 3 — The "2026" Polish** *(planned)*
-  - [ ] Fast startup without obsolete services (eShop, Miiverse, etc.)
-  - [ ] Clean Linux integration (HOME button overlay, session management)
+### Milestone 1 — Displayed & Navigable Menu *(in progress)*
+- [x] Booting the recompiled binary and initializing GX2 / Vulkan
+- [x] Rendering initial frames (TV & DRC)
+- [x] Fixed inverted `ACP` response vector & missing `app_type` offset (`+0x44` in `hle_mcp.cpp`)
+- [x] Bypassed initial setup (`cafe.initial_launch = 2`, `eula_agree = 1`)
+- [x] Implemented `MCP_GetOverlayAppInfo` (fixed error `157-9999`)
+- [x] Fixed HOME button crash (`/dev/im`) and `GX2` per-core null-pointer crash (`SYS ProcUI Core 1`)
+- [x] Basic Xbox controller input (`RECOMP_STICKS` / `RECOMP_PRESS`)
+- [ ] Pass the account screen / resolve `ErrEula: client version 3.` (`seadAssertCafe.cpp:23`)
+- [ ] Reach and interact with the main Wii U Menu grid
 
-## Prerequisites
+### Milestone 2 — Applets & Multi-Title *(in progress)*
+- [x] Mii Maker (`00050010-1004a200`) boots as a standalone bundle
+- [ ] Wire up `sysapp` / `MCP` / `iosu::launch_title` to launch applets from the menu
+- [ ] Full support for system applets (Mii Maker, System Settings...)
 
-To build and run this project, you will need:
-- A **Linux** system with a **Vulkan**-compatible GPU
-- **`rpxrecomp`** and its build dependencies
-- **Your own Wii U system files**, legally dumped from your console (see the disclaimer below)
+### Milestone 3 — PC / Steam Integration *(planned)*
+- [ ] Replace menu tiles with PC games and applications (custom icons and metadata)
+- [ ] Reliable game launching (Steam, native executables) and clean return-to-menu flow
 
-## ⚖️ Legal Disclaimer
+### Milestone 4 — The "2026" Polish *(planned)*
+- [ ] Fast startup without obsolete services
+- [ ] Clean Linux integration (HOME button overlay, session management)
+- [ ] Dedicated WII W apps & features (Themes, Miiverse, Discord integration...)
 
-This repository **does not contain any proprietary Nintendo files**: no `.rpx` binaries, no encryption keys, no NAND dumps, and no graphical or audio assets.
+### Completed
+- **Stage B (ACP boot crash):** Fixed missing `app_type` (`0x9000002f`) at MCP title-info offset `+0x44` in `runtime/hle_mcp.cpp` (`e2ed35c`).
+- **Stage C & D (Stability & Input):** Menu renders TV/DRC frames; Xbox stick/button inputs mapped via `RECOMP_STICKS` / `RECOMP_PRESS`.
+- **Stage E (Setup Bypass & Overlay):**
+  - Fixed `cafe.initial_launch` logic (`2` = setup complete, `eula_agree = 1`).
+  - Implemented `MCP_GetOverlayAppInfo` in `runtime/hle_mcp.cpp` (resolved error `157-9999`, `c99ce13`).
+  - Updated ACT stub (`5a4c154`) and fixed HOME button crash.
+- **GX2 Per-Core Init:** Added per-core GX2 driver struct initialization in `runtime/gx2.cpp` to resolve the `write to guest address 00000000` crash on `SYS ProcUI Core 1`.
+- **Mii Maker (`00050010-1004a200`):** Verified booting as a standalone bundle; `launch_title` path documented in `FORK-NOTES.md`.
 
-To use this project, you must supply the files extracted from your **own Wii U console**. This project is developed purely for preservation, technical research, and nostalgia, and is not affiliated with or endorsed by Nintendo.
-
-## Installation & Usage *(WIP)*
-
-```bash
-git clone [https://github.com/Cypille/WII-W.git](https://github.com/Cypille/WII-W.git)
-cd WII-W
-# Place your Wii U dumps in ./nand/ (ignored by Git)
-# Build instructions coming soon...
-```
+### Current Blockers
+- Menu stays on the **"Ajouter un utilisateur"** screen despite injected ACT / `FFL_ODB.dat` data.
+- `ErrEula: client version 3.` (`seadAssertCafe.cpp:23`) triggered after the GX2 fix.
+- Full multi-title / applet foreground switching (`ProcUI` / `sysapp` / `MCP`) not yet wired up.
