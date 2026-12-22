@@ -1,0 +1,258 @@
+#include "preferences.h"
+#include <QTemporaryDir>
+#include <cassert>
+#include <cstring>
+
+int main() {
+    QTemporaryDir config;
+    if (!config.isValid() || !qputenv("XDG_CONFIG_HOME", config.path().toUtf8())) return 1;
+    struct State { double volume = -1, paused = -1, scaling = -1, latency = -1, resampler = -1, routing = -1, saturation = -1; } state;
+    CafeUiHost host{};
+    host.user = &state;
+    host.setting = [](void *user, const char *name, double value) {
+        auto &s = *static_cast<State *>(user);
+        if (!std::strcmp(name, "volume")) s.volume = value;
+        else if (!std::strcmp(name, "paused")) s.paused = value;
+        else if (!std::strcmp(name, "scaling")) s.scaling = value;
+        else if (!std::strcmp(name, "audio.latency")) s.latency = value;
+        else if (!std::strcmp(name, "audio.resampler")) s.resampler = value;
+        else if (!std::strcmp(name, "audio.routing")) s.routing = value;
+        else if (!std::strcmp(name, "saturation")) s.saturation = value;
+    };
+    Preferences::setHost(&host);
+    {
+        QSettings saved("cafe", "cafe");
+        saved.setValue("keyboard/bind.a", int(Qt::Key_F3));
+        saved.setValue("keyboard/bind.b", int(Qt::Key_F11));
+        saved.setValue("display/sharp", true);
+    }
+    {
+        Preferences prefs;
+        // Sharp scaling from before the filter choice is Nearest; the default is Bilinear.
+        assert(prefs.integer("scaling") == 0 && state.scaling == 0);
+        assert(!QSettings("cafe", "cafe").contains("display/sharp"));
+        prefs.reset("display");
+        assert(prefs.integer("scaling") == 1 && state.scaling == 1);
+        prefs.set("scaling", 9);
+        assert(prefs.integer("scaling") == 4 && state.scaling == 4);
+        // The picture effects start neutral and reach the host.
+        assert(!prefs.integer("antialiasing") && prefs.values()["sharpening"].toDouble() == 0);
+        assert(prefs.values()["brightness"].toDouble() == 1 && prefs.values()["contrast"].toDouble() == 1);
+        assert(state.saturation == 1);
+        prefs.set("saturation", 3);
+        assert(state.saturation == 2);
+        assert(prefs.integer("motion") == 0);
+        prefs.set("motion", 2);
+        assert(!prefs.integer("bind.a") && !prefs.integer("bind.b"));
+        prefs.reset("keyboard");
+        for (int key : {Qt::Key_F3, Qt::Key_F11, Qt::Key_Escape}) {
+            assert(!prefs.bind("a", key));
+            assert(prefs.integer("bind.a") == Qt::Key_Z);
+        }
+        assert(prefs.bind("a", Qt::Key_X));
+        assert(prefs.integer("bind.a") == Qt::Key_X && prefs.integer("bind.b") == Qt::Key_Z);
+        assert(!prefs.integer("discordEnabled"));
+        prefs.set("discordEnabled", true);
+        assert(state.volume == 1 && !prefs.integer("muteAll"));
+        assert(prefs.integer("transparentMenu") && prefs.integer("showMenuHint") && prefs.integer("pauseWhileMenu"));
+        assert(state.paused == 0);
+        prefs.set("muteAll", true);
+        assert(state.volume == 0);
+        prefs.set("volume", 0.5);
+        assert(state.volume == 0);
+        prefs.set("muteWhileMenu", true);
+        prefs.setMenuOpen(true);
+        assert(state.paused == 1);
+        prefs.set("pauseWhileMenu", false);
+        assert(state.paused == 0);
+        prefs.setMenuOpen(false);
+        assert(state.volume == 0 && state.paused == 0);
+        prefs.set("transparentMenu", false);
+        prefs.set("showMenuHint", false);
+        assert(!prefs.restartNeeded());
+        // Frostline is the default theme. Its typeface differs from the others', and Qt Quick keeps the
+        // font it started with, so only a change of typeface waits for a restart.
+        assert(prefs.integer("theme") == 4 && Preferences::fontFamily(4) == "IBM Plex Sans");
+        prefs.set("theme", 9);
+        assert(prefs.integer("theme") == 4 && !prefs.restartNeeded());
+        prefs.set("theme", 0);
+        assert(prefs.restartNeeded() && Preferences::fontFamily(0) == "Fira Sans");
+        prefs.set("theme", 3);
+        assert(prefs.restartNeeded());
+        prefs.set("theme", 4);
+        assert(!prefs.restartNeeded());
+    }
+
+    state = {};
+    Preferences prefs;
+    assert(prefs.integer("motion") == 2);
+    prefs.reset("controls");
+    assert(prefs.integer("motion") == 0);
+    assert(prefs.integer("discordEnabled"));
+    assert(state.volume == 0 && prefs.integer("muteAll"));
+    assert(!prefs.integer("transparentMenu") && !prefs.integer("showMenuHint") && !prefs.integer("pauseWhileMenu"));
+    assert(state.paused == 0);
+    prefs.reset("appearance");
+    assert(prefs.integer("transparentMenu") && prefs.integer("showMenuHint") && prefs.integer("pauseWhileMenu"));
+    assert(state.volume == 0 && state.paused == 0);
+    prefs.setMenuOpen(true);
+    assert(state.paused == 1);
+    prefs.set("muteAll", false);
+    assert(state.volume == 0);
+    prefs.set("muteInBackground", true);
+    prefs.setAppActive(false);
+    prefs.setMenuOpen(false);
+    assert(state.volume == 0 && state.paused == 0);
+    prefs.setAppActive(true);
+    assert(state.volume == 0.5);
+    prefs.set("muteAll", true);
+    prefs.reset("audio");
+    assert(state.volume == 1 && !prefs.integer("muteAll"));
+
+    // Output: the host hears each choice live and keeps it in range; the device waits for a restart
+    // and reaches the next start as the variable RECOMP_AUDIO_OUTPUT.
+    assert(state.latency == 1 && state.resampler == 0 && state.routing == 0);
+    assert(prefs.values()["outputDevice"].toString().isEmpty());
+    prefs.set("audioLatency", 0);
+    prefs.set("resampler", 1);
+    prefs.set("routing", 2);
+    assert(state.latency == 0 && state.resampler == 1 && state.routing == 2);
+    prefs.set("audioLatency", 7);
+    prefs.set("resampler", -3);
+    prefs.set("routing", 5);
+    assert(state.latency == 2 && state.resampler == 0 && state.routing == 2);
+    assert(!prefs.restartNeeded());
+    prefs.set("outputDevice", "Headphones");
+    assert(prefs.restartNeeded() && Preferences::saved("outputDevice").toString() == "Headphones");
+    static QByteArray device;
+    Preferences::exportEnvironment([](const char *name, const char *value) {
+        if (!std::strcmp(name, "RECOMP_AUDIO_OUTPUT")) device = value;
+    });
+    assert(device == "Headphones");
+    prefs.reset("audio");
+    assert(state.latency == 1 && state.resampler == 0 && state.routing == 0 && !prefs.restartNeeded());
+    device.clear();
+    Preferences::exportEnvironment([](const char *name, const char *) { assert(std::strcmp(name, "RECOMP_AUDIO_OUTPUT")); });
+
+    // Graphics: the scale goes to the host and stays in range; vsync waits for a restart.
+    double scale = 0;
+    host.user = &scale;
+    host.setting = [](void *user, const char *name, double value) {
+        if (!std::strcmp(name, "graphics.scale")) *static_cast<double *>(user) = value;
+    };
+    assert(prefs.values()["resolutionScale"].toDouble() == 1 && !prefs.integer("vsync") &&
+           !prefs.integer("performanceOverlay"));
+    prefs.set("resolutionScale", 8);
+    assert(scale == 4 && prefs.values()["resolutionScale"].toDouble() == 4);
+    static double anisotropy = 0, fast_cube_maps = 0, renderer_mode = -1;
+    host.setting = [](void *user, const char *name, double value) {
+        if (!std::strcmp(name, "graphics.scale")) *static_cast<double *>(user) = value;
+        else if (!std::strcmp(name, "graphics.anisotropy")) anisotropy = value;
+        else if (!std::strcmp(name, "graphics.fastCubeMaps")) fast_cube_maps = value;
+        else if (!std::strcmp(name, "graphics.rendererMode")) renderer_mode = value;
+    };
+    // Accurate is the default; Performance applies live in both directions without needing a restart.
+    assert(prefs.integer("rendererMode") == 0);
+    prefs.set("rendererMode", 1);
+    assert(renderer_mode == 1 && prefs.integer("rendererMode") == 1 && !prefs.restartNeeded());
+    prefs.set("rendererMode", 0);
+    assert(renderer_mode == 0 && prefs.integer("rendererMode") == 0 && !prefs.restartNeeded());
+    prefs.set("rendererMode", 1);
+    prefs.reset("graphics");
+    assert(renderer_mode == 0 && prefs.integer("rendererMode") == 0 && !prefs.restartNeeded());
+    assert(prefs.integer("anisotropy") == 1);
+    prefs.set("anisotropy", 32);
+    assert(anisotropy == 16 && prefs.integer("anisotropy") == 16);
+    // Hacks are off at first and go to the host at once.
+    assert(!prefs.integer("fastCubeMaps"));
+    prefs.set("fastCubeMaps", true);
+    assert(fast_cube_maps == 1 && !prefs.restartNeeded());
+    // The overlay shows what it always has until the user picks otherwise.
+    for (const char *shown : {"overlayFps", "overlayFrameTime", "overlayGraph", "overlayDetails"})
+        assert(prefs.integer(shown));
+    for (const char *hidden : {"overlayLows", "overlayGpu", "overlayCorner"}) assert(!prefs.integer(hidden));
+    prefs.set("overlayCorner", 9);
+    assert(prefs.integer("overlayCorner") == 3);
+    prefs.set("overlayCorner", -2);
+    assert(prefs.integer("overlayCorner") == 0);
+    prefs.set("overlayLows", true);
+    prefs.set("overlayFps", false);
+    prefs.set("overlayCorner", 2);
+    assert(prefs.integer("overlayLows") && !prefs.integer("overlayFps") && prefs.integer("overlayCorner") == 2);
+    prefs.set("performanceOverlay", true);
+    assert(!prefs.restartNeeded());
+    prefs.set("vsync", true);
+    assert(prefs.restartNeeded() && Preferences::saved("vsync").toBool());
+    prefs.reset("graphics");
+    assert(scale == 1 && anisotropy == 1 && !fast_cube_maps && !prefs.integer("performanceOverlay") &&
+           !prefs.restartNeeded());
+    assert(prefs.integer("overlayFps") && !prefs.integer("overlayLows") && !prefs.integer("overlayCorner"));
+    assert(!Preferences::saved("vsync").toBool() && !Preferences::saved("missing").isValid());
+
+    // The debug views are off at first, go to the host at once and need no restart.
+    static double debug[4];
+    host.setting = [](void *, const char *name, double value) {
+        const char *keys[] = {"graphics.wireframe", "graphics.maskDraws", "graphics.maskFirst", "graphics.maskLast"};
+        for (unsigned i = 0; i < 4; ++i)
+            if (!std::strcmp(name, keys[i])) debug[i] = value;
+    };
+    assert(!prefs.integer("wireframe") && !prefs.integer("maskDraws") && !prefs.integer("maskFirst") &&
+           !prefs.integer("maskLast"));
+    prefs.set("wireframe", true);
+    prefs.set("maskDraws", true);
+    prefs.set("maskFirst", 12);
+    prefs.set("maskLast", 1000000);
+    assert(debug[0] == 1 && debug[1] == 1 && debug[2] == 12 && debug[3] == 100000 && !prefs.restartNeeded());
+    prefs.reset("debug");
+    assert(!debug[0] && !debug[1] && !debug[2] && !debug[3] && !prefs.integer("wireframe"));
+
+    assert(!prefs.integer("asyncTrace"));
+    prefs.set("asyncTrace", true);
+    assert(prefs.restartNeeded() && Preferences::saved("asyncTrace").toBool());
+    static bool trace = false;
+    Preferences::exportEnvironment([](const char *name, const char *value) {
+        if (!std::strcmp(name, "RECOMP_TRACE_ASYNC")) trace = !std::strcmp(value, "1");
+    });
+    assert(trace);
+    prefs.reset("engine");
+    assert(!prefs.restartNeeded() && !Preferences::saved("asyncTrace").toBool());
+
+    assert(!prefs.integer("fastShaderMath"));
+    prefs.set("fastShaderMath", true);
+    assert(prefs.restartNeeded());
+    static bool fast = false;
+    Preferences::exportEnvironment([](const char *name, const char *value) {
+        if (!std::strcmp(name, "RECOMP_LATTE_FAST_MATH")) fast = !std::strcmp(value, "1");
+    });
+    assert(fast);
+    prefs.reset("graphics");
+    assert(!prefs.integer("fastShaderMath") && !prefs.restartNeeded());
+
+    assert(!prefs.integer("exactMultiplyAdd"));
+    prefs.set("exactMultiplyAdd", true);
+    assert(prefs.restartNeeded());
+    static bool exact = false;
+    Preferences::exportEnvironment([](const char *name, const char *value) {
+        if (!std::strcmp(name, "RECOMP_LATTE_EXACT_MULADD")) exact = !std::strcmp(value, "1");
+    });
+    assert(exact);
+    prefs.reset("graphics");
+    assert(!prefs.integer("exactMultiplyAdd") && !prefs.restartNeeded());
+
+    assert(prefs.integer("allowUnsigned"));
+    prefs.set("allowUnsigned", false);
+    assert(prefs.restartNeeded() && !Preferences::saved("allowUnsigned").toBool());
+    static bool exported = false;
+    Preferences::exportEnvironment([](const char *name, const char *value) {
+        if (!std::strcmp(name, "RECOMP_ALLOW_UNSIGNED")) exported = !std::strcmp(value, "0");
+    });
+    assert(exported);
+    prefs.reset("engine");
+    assert(prefs.integer("allowUnsigned") && !prefs.restartNeeded());
+    Preferences::exportEnvironment([](const char *name, const char *) {
+        assert(std::strcmp(name, "RECOMP_ALLOW_UNSIGNED"));
+        assert(std::strcmp(name, "RECOMP_TRACE_ASYNC"));
+        assert(std::strcmp(name, "RECOMP_LATTE_FAST_MATH"));
+        assert(std::strcmp(name, "RECOMP_LATTE_EXACT_MULADD"));
+    });
+}

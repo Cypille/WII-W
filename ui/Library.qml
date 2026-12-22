@@ -1,0 +1,401 @@
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Effects
+import Cafe.Ui
+
+// A grid of title icons with a dock below it for the selected title.
+Item {
+    id: page
+    signal launch(string titleId, string name)
+    signal resume
+    signal openNand
+    signal openMods(string titleId)
+    property bool running: false
+    property string runningId
+    property string runningTitle
+    readonly property bool canResume: running && runningId === currentTitle.titleId
+    property bool starting: false
+    property int current: 0
+
+    readonly property int gutter: width < 900 ? Theme.s5 : Theme.s6
+    readonly property int inset: height < 540 ? Theme.s4 : Theme.s5
+    readonly property real span: width - 2 * gutter
+    readonly property int labelHeight: 28
+    readonly property int dockHeight: height < 540 ? 72 : 88
+    readonly property real availableHeight: height - dockHeight - 2 * inset
+
+    // Fit two rows at minimum size and keep icons at or below their native resolution.
+    readonly property int columns: Math.max(1, Math.round((span + Theme.s4) / (128 + Theme.s4)))
+    readonly property int tile: Math.min(128, Math.floor((span + Theme.s4) / columns) - Theme.s4,
+                                         Math.max(112, Math.floor((availableHeight - Theme.s4) / 2) - labelHeight))
+    readonly property real row: tile + labelHeight + Theme.s4
+
+    Component.onCompleted: {
+        if (titles.rowCount()) scroller.forceActiveFocus()
+        else if (nandButton.visible) nandButton.forceActiveFocus()
+    }
+
+    TitleLibrary { id: titles }
+    readonly property var currentTitle: ({
+        name: titles.data(titles.index(current, 0), TitleLibrary.NameRole) ?? "",
+        code: titles.data(titles.index(current, 0), TitleLibrary.CodeRole) ?? "",
+        detail: titles.data(titles.index(current, 0), TitleLibrary.DetailRole) ?? "",
+        standalone: titles.data(titles.index(current, 0), TitleLibrary.StandaloneRole) ?? false,
+        titleId: titles.data(titles.index(current, 0), TitleLibrary.IdRole) ?? ""
+    })
+
+    property int modRevision: 0
+    Connections {
+        target: ModStore
+        function onChanged() { page.modRevision += 1 }
+    }
+    readonly property bool canManageMods: currentTitle.titleId.length > 0 && !currentTitle.standalone
+    readonly property int currentModCount: modRevision >= 0 && canManageMods ? ModStore.titleModCount(currentTitle.titleId) : 0
+    readonly property bool currentNeedsRebuild: modRevision >= 0 && canManageMods && ModStore.titleNeedsRebuild(currentTitle.titleId)
+    readonly property var detailParts: {
+        if (!currentTitle.detail) return []
+        return currentTitle.detail.split(" · ").filter(part => part.length > 0)
+    }
+    readonly property string dockStatusMessage: NandStore.busy ? "Waiting for the NAND operation to finish"
+        : running && !canResume ? "Stop the running title to start this one" : ""
+
+    Column {
+        anchors.centerIn: parent
+        visible: titles.rowCount() === 0
+        spacing: Theme.s2
+        Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: page.running ? page.runningTitle || "A title is running"
+                : page.starting ? "Starting title…" : "No titles yet"
+            color: Theme.ink
+            font.pixelSize: Theme.tTitle
+            font.weight: Font.DemiBold
+        }
+        Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            visible: !page.starting
+            text: page.running ? "Open Cafe without a title to choose from your library."
+                               : "Build titles from your console dump, or add a game, on the NAND page."
+            color: Theme.muted
+            font.pixelSize: Theme.tBody
+        }
+        CafeButton {
+            id: nandButton
+            anchors.horizontalCenter: parent.horizontalCenter
+            visible: !page.running && !page.starting
+            text: "Open NAND"
+            onClicked: page.openNand()
+        }
+    }
+
+    Flickable {
+        id: scroller
+        x: page.gutter - 6
+        y: page.inset - 6
+        width: page.width - x
+        height: page.availableHeight + 12
+        contentWidth: width
+        contentHeight: grid.height + 12
+        onActiveFocusChanged: if (activeFocus) page.revealCurrent()
+        onHeightChanged: Qt.callLater(page.revealCurrent)
+        onWidthChanged: Qt.callLater(page.revealCurrent)
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: CafeScrollBar { rightPadding: Theme.s1 }
+        activeFocusOnTab: titles.rowCount() > 0
+        Keys.onLeftPressed: page.move(-1)
+        Keys.onRightPressed: page.move(1)
+        Keys.onUpPressed: event => {
+            event.accepted = page.current >= page.columns
+            if (event.accepted) page.move(-page.columns)
+        }
+        Keys.onDownPressed: event => {
+            const rowStart = page.current - page.current % page.columns
+            event.accepted = rowStart + page.columns < titles.rowCount()
+            if (event.accepted) page.move(page.columns)
+        }
+        Keys.onReturnPressed: page.play()
+        Keys.onEnterPressed: page.play()
+        Keys.onPressed: event => {
+            if (event.key === Qt.Key_Home) page.move(-page.current)
+            else if (event.key === Qt.Key_End) page.move(titles.rowCount())
+            else return
+            event.accepted = true
+        }
+
+        Grid {
+            id: grid
+            x: 6
+            y: 6
+            columns: page.columns
+            columnSpacing: Math.floor((page.span - columns * page.tile) / Math.max(1, columns - 1))
+            rowSpacing: Theme.s4
+
+            Repeater {
+                model: titles
+                delegate: Item {
+                    id: cell
+                    required property string name
+                    required property string icon
+                    required property string titleId
+                    required property int index
+                    width: page.tile
+                    height: page.tile + page.labelHeight
+                    Accessible.role: Accessible.ListItem
+                    Accessible.name: cell.name
+                    Accessible.selected: page.current === cell.index
+
+                    Rectangle {
+                        id: art
+                        width: page.tile
+                        height: page.tile
+                        radius: Theme.rTile
+                        color: Theme.raised
+                        border.color: page.current === cell.index ? "transparent" : Theme.hairline
+                        Text {
+                            anchors.centerIn: parent
+                            visible: !cell.icon
+                            text: cell.name.charAt(0).toUpperCase()
+                            font.pixelSize: page.tile / 2
+                            font.weight: Font.Medium
+                            color: Theme.muted
+                        }
+                        Image {
+                            id: iconImage
+                            anchors.fill: parent
+                            anchors.margins: 1
+                            source: cell.icon
+                            sourceSize: Qt.size(page.tile * 2, page.tile * 2)
+                            smooth: true
+                            mipmap: true
+                            layer.enabled: true
+                            layer.effect: MultiEffect {
+                                maskEnabled: true
+                                maskSource: ShaderEffectSource {
+                                    sourceItem: Rectangle { width: art.width - 2; height: art.height - 2; radius: art.radius - 1 }
+                                    textureSize: Qt.size(2 * (art.width - 2), 2 * (art.height - 2))
+                                    smooth: true
+                                }
+                                maskThresholdMin: 0.5
+                                maskSpreadAtMin: 1
+                                brightness: hover.hovered ? 0.06 : 0
+                            }
+                        }
+                        FocusRing {
+                            visible: page.current === cell.index
+                            opacity: scroller.activeFocus ? 1 : 0.35
+                        }
+                    }
+                    Text {
+                        y: page.tile + 8
+                        width: page.tile
+                        text: cell.name
+                        color: page.current === cell.index ? Theme.ink : Theme.muted
+                        font.pixelSize: Theme.tBody
+                        font.weight: Font.Medium
+                        elide: Text.ElideRight
+                    }
+                    HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
+                    TapHandler {
+                        onTapped: { page.current = cell.index; scroller.forceActiveFocus() }
+                        onDoubleTapped: { page.current = cell.index; page.play() }
+                    }
+                }
+            }
+        }
+    }
+
+    function play() {
+        if (canResume) resume()
+        else if (!running && !starting && !NandStore.busy && currentTitle.titleId) launch(currentTitle.titleId, currentTitle.name)
+    }
+
+    function move(step) {
+        const next = Math.max(0, Math.min(titles.rowCount() - 1, current + step))
+        current = next
+        revealCurrent()
+    }
+
+    function revealCurrent() {
+        const top = Math.floor(current / columns) * row
+        const bottom = top + tile + labelHeight + 12
+        scroller.cancelFlick()
+        if (top < scroller.contentY) scroller.contentY = top
+        else if (bottom > scroller.contentY + scroller.height) scroller.contentY = bottom - scroller.height
+    }
+
+    Item {
+        id: dock
+        visible: titles.rowCount() > 0
+        width: parent.width
+        height: page.dockHeight
+        anchors.bottom: parent.bottom
+
+        Rectangle { width: parent.width; height: 1; color: Theme.hairline }
+
+        Column {
+            x: page.gutter
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Theme.s1
+            readonly property real maxCopyWidth: Math.max(0, dock.width - 2 * page.gutter - dockActions.width - Theme.s4)
+            Text {
+                width: parent.maxCopyWidth
+                elide: Text.ElideRight
+                text: page.currentTitle.name
+                color: Theme.ink
+                font.pixelSize: Theme.tTitle
+                font.weight: Font.DemiBold
+            }
+            Text {
+                visible: page.dockStatusMessage.length > 0
+                width: parent.maxCopyWidth
+                elide: Text.ElideRight
+                text: page.dockStatusMessage
+                color: Theme.muted
+                font.pixelSize: Theme.tBody
+            }
+            Row {
+                visible: page.dockStatusMessage.length === 0 && page.detailParts.length > 0
+                width: parent.maxCopyWidth
+                spacing: Theme.s2
+                clip: true
+                Text {
+                    visible: page.currentTitle.code.length > 0
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: page.currentTitle.code
+                    color: Theme.muted
+                    font.pixelSize: Theme.tBody
+                    font.features: { "tnum": 1 }
+                }
+                Repeater {
+                    model: page.detailParts.filter(part => part !== page.currentTitle.code)
+                    delegate: Rectangle {
+                        required property string modelData
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: 20
+                        width: metaTag.implicitWidth + Theme.s2 * 2
+                        radius: Math.min(Theme.rSmall, 5)
+                        color: Theme.raised2
+                        border.color: Theme.hairline
+                        Text {
+                            id: metaTag
+                            anchors.centerIn: parent
+                            text: parent.modelData
+                            color: Theme.muted
+                            font.pixelSize: 12
+                            font.features: { "tnum": 1 }
+                        }
+                    }
+                }
+            }
+        }
+        Row {
+            id: dockActions
+            anchors.right: parent.right
+            anchors.rightMargin: page.gutter
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Theme.s2
+            CafeButton {
+                id: modsButton
+                text: page.currentModCount > 0 ? "Mods (" + page.currentModCount + ")" : "Mods"
+                enabled: page.canManageMods
+                Accessible.name: page.currentNeedsRebuild ? text + ", rebuild required" : text
+                onClicked: page.openMods(page.currentTitle.titleId)
+                contentItem: Row {
+                    spacing: Theme.s2
+                    Rectangle {
+                        visible: page.currentNeedsRebuild
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 7
+                        height: 7
+                        radius: 3.5
+                        color: Theme.accent
+                        Accessible.ignored: true
+                    }
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: modsButton.text
+                        color: !modsButton.enabled ? Theme.muted : Theme.ink
+                        opacity: modsButton.enabled ? 1 : 0.7
+                        font.pixelSize: Theme.tLabel
+                        font.weight: Font.Medium
+                        font.features: { "tnum": 1 }
+                    }
+                }
+            }
+            CafeButton {
+                id: optionsButton
+                text: "Options"
+                enabled: page.currentTitle.titleId.length > 0 && !page.currentTitle.standalone
+                onClicked: options.open()
+            }
+            CafeButton {
+                id: playButton
+                text: page.canResume ? "Resume" : page.starting ? "Starting…" : "Play"
+                primary: true
+                enabled: page.canResume || (!page.running && !page.starting && !NandStore.busy)
+                leftPadding: Theme.s6
+                rightPadding: Theme.s6
+                onClicked: page.play()
+            }
+        }
+    }
+
+    // What else can be done with the selected title. Up and down move, B or Escape closes.
+    component Option: CafeButton {
+        width: Math.max(implicitWidth, 220)
+        quiet: true
+        alignment: Text.AlignLeft
+        onClicked: options.close()
+    }
+    Popup {
+        id: options
+        property bool saves: false
+        parent: optionsButton
+        x: optionsButton.width - width
+        y: -height - Theme.s2
+        padding: Theme.s1
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        onAboutToShow: saves = NandStore.hasSaves(page.currentTitle.titleId)
+        onOpened: (backupOption.enabled ? backupOption : folderOption).forceActiveFocus(Qt.TabFocusReason)
+        onClosed: optionsButton.forceActiveFocus(Qt.TabFocusReason)
+        background: Rectangle {
+            color: Theme.raised2
+            radius: Theme.rControl
+            border.color: Theme.hairlineStrong
+        }
+        contentItem: Column {
+            function move(step) {
+                const items = []
+                for (const item of children)
+                    if (item.enabled && item.visible) items.push(item)
+                const next = items[Math.max(0, Math.min(items.length - 1, items.findIndex(item => item.activeFocus) + step))]
+                next?.forceActiveFocus(step > 0 ? Qt.TabFocusReason : Qt.BacktabFocusReason)
+            }
+            Keys.onUpPressed: move(-1)
+            Keys.onDownPressed: move(1)
+            Keys.onPressed: event => {
+                if (event.key !== Qt.Key_Back) return
+                event.accepted = true
+                options.close()
+            }
+            Option {
+                id: backupOption
+                text: "Back up saves"
+                enabled: options.saves && !page.running && !NandStore.busy
+                onClicked: NandStore.backupSaves(page.currentTitle.titleId, page.currentTitle.name)
+            }
+            Option {
+                text: "Open save folder"
+                enabled: options.saves
+                onClicked: NandStore.showSaves(page.currentTitle.titleId)
+            }
+            Option {
+                id: folderOption
+                text: "Open title folder"
+                onClicked: NandStore.showTitle(page.currentTitle.titleId)
+            }
+        }
+    }
+}

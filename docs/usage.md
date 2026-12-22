@@ -1,0 +1,507 @@
+# Building and running
+
+Inputs, build targets, the Cafe interface, settings, and the `rpxrecomp` command line.
+
+| Section | Covers |
+|---|---|
+| [Inputs](#inputs) | The dumps and the virtual NAND a build needs, and the host's build requirements |
+| [Make targets](#make-targets) | Building and running from `make`, the Cafe interface, the NAND page and adding a game |
+| [Settings](#settings) | The seven sections of the Settings tab |
+| [Performance overlay](#performance-overlay) | FPS, frame time and GPU time while a title runs |
+| [Audio](#audio) | Latency, resampling, play mix and output device |
+| [Discord Rich Presence](#discord-rich-presence) | Sharing the running title |
+| [Using `rpxrecomp` by hand](#using-rpxrecomp-by-hand) | Bundles, CPU levels, PGO, title directories, homebrew and run-time libraries |
+| [Options](#options) | The `rpxrecomp` flags |
+| [Windows](#windows) | Cross-compiling Cafe and bundles from Linux |
+
+## Inputs
+
+| Input | Default path | Needed for |
+|---|---|---|
+| System dump from your own console (`storage_mlc01/` + `system/`) | `build/dumps/console` | Virtual NAND, `root`, system title bundles |
+| Decrypted `fw.img` body from the same console | `build/dumps/fw/fw-body.bin` | Recompiled IOSU processes (`MCP`, `ACP`, `FPD`, `AUXIL`) |
+| Virtual NAND | `~/.local/share/rpxrecomp/nand` (or `RECOMP_NAND`) | Storage, saves and settings. Created on first setup |
+
+The host build needs:
+
+- CMake and Ninja
+- SDL3
+- Qt 6 (Quick, Quick Controls, Network, Wayland)
+- The Vulkan headers and loader, and Vulkan Memory Allocator
+- shaderc
+- zlib
+- OpenSSL's libcrypto
+- FFmpeg's libavcodec and libavutil, for H.264 video decoding
+- Rust (`cargo`)
+- A C++20 compiler
+
+The `Makefile` and `scripts/*.sh` enter `shell.nix` on their own through `scripts/shell.sh`.
+
+## Make targets
+
+```sh
+# Build rpxrecomp, host/cafe, IOSU, root and every system title into build/recomp.
+# Uses the local dumps, creates the virtual NAND if it is missing, strips build intermediates.
+make system
+
+# Open the title library
+make run                     # or build/recomp/host/cafe
+
+# Run one title
+build/recomp/host/cafe build/recomp/bundles/menu
+
+# Build the host and the recompiler used by the NAND page
+make
+
+# Rust, C++ and Vulkan tests
+make test
+
+# Dev shell
+make shell
+```
+
+### Cafe interface
+
+The Qt Quick interface is built into `cafe`.
+
+| Action | Result |
+|---|---|
+| Select a title and press Return or controller A | Boots the system with that title |
+| Escape or Guide during play | Opens the menu |
+| Stop | Returns to the library |
+| Pass a bundle or set `RECOMP_COLDBOOT_TITLE` | Cafe boots directly, and Stop exits |
+| `CAFE_UI=sdl` | A bare SDL window |
+| `SDL_VIDEO_DRIVER=offscreen` | A headless run |
+
+### NAND page
+
+The NAND page does these:
+
+- Verifies, creates and resets the virtual NAND.
+- Backs up saves.
+- Pulls a fresh dump from the console.
+- Builds the titles in the library.
+
+| Item | Behavior |
+|---|---|
+| Reset | Keeps the old NAND next to the new one as a dated backup |
+| Save backups | `.tar.gz` archives of `usr/save` in `backups/`, next to the NAND |
+| Backing up one title's saves | The library's Options menu |
+| Tool and dump | The release build of `rpxrecomp` and the dump in `build/dumps/console` |
+| `CAFE_DUMPS` | Use a different dump directory |
+| `CAFE_REPO` | Set to the repository root if you built outside the default output tree, so Cafe can find the tool and dump |
+
+### Add a game
+
+**Add a game** on the NAND page installs a decrypted dump of a game, its update or its DLC from your
+own console.
+
+1. Choose the title's folder, or drop the folder on the Cafe window. The folder holds `code`,
+   `content` and `meta`. It needs `code/app.xml` and, for a game or an update, the RPX.
+   `code/title.tmd` is optional.
+2. Cafe runs `rpxrecomp nand install`, which copies the title into the NAND and gives it a ticket
+   ([runtime](runtime.md#virtual-nand)).
+3. Cafe recompiles the installed copy into `bundles/<title ID>`, inside the dev shell when Cafe runs
+   from the source tree.
+4. The game appears in the library when the build ends.
+
+| Case | Result |
+|---|---|
+| Installing an update | Builds its game again |
+| An update whose game is not installed yet | Applies once the game is added |
+| DLC | Has no program, so it is installed without a build |
+| A title that is already installed | Left as it is and built again. This is how to retry after a failed or canceled build |
+| A rebuilt game that Cafe has already loaded | Runs its old build until you restart Cafe |
+
+### Build progress
+
+While Cafe builds titles (add, rebuild or **Build titles**), a popup shows the title, a progress bar
+and an estimate of the time left.
+
+| Item | Behavior |
+|---|---|
+| Estimate | Appears after a few of the generated C files have compiled |
+| **Hide** | Keeps the build running |
+| **Show progress** (NAND or Mods page) | Brings the popup back |
+| **Cancel** | Stops the build |
+| `RPX_PROGRESS` | Cafe sets it for the commands it runs. It makes `scripts/setup.sh` and `runtime/recomp.mk` print `rpx-progress:` lines for Cafe. They print nothing without it |
+
+### Console settings
+
+**Settings → Console** changes what the system software reads from the NAND's settings files
+(`slc/proc/prefs`): language, country, initial setup, parental controls and the GamePad's rumble
+setting.
+
+- It writes nothing while a title runs.
+- It copies each file to `backups/console/` before it changes.
+- A reset starts again from the dump's files.
+
+### `scripts/setup.sh`
+
+| Use | Command or setting |
+|---|---|
+| Pull fresh dumps from a live console. It never runs unless you ask for it | `scripts/setup.sh --pull` |
+| Name the console, if it needs an address | `--console <address>` |
+| Build only some titles, or keep the C and object files for incremental rebuilds | `SETUP_ARGS="--title menu --keep-build"` with `make system`, or call `scripts/setup.sh` directly |
+
+## Settings
+
+The Settings tab of Cafe has seven sections. Most apply at once. The engine settings in Advanced are
+read at start, and Cafe offers a restart. The settings are stored in `~/.config/cafe`.
+
+| Section | Holds |
+|---|---|
+| Display | Fullscreen, where the GamePad screen goes (beside the TV, hidden or in its own window), and the picture's scaling filter, anti-aliasing, sharpening, brightness, contrast and saturation ([graphics](graphics.md#output-scaling)) |
+| Graphics | Internal resolution, anisotropic filtering, vsync and the [performance overlay](#performance-overlay) |
+| Audio | Volumes, muting and the [output choices](#audio) |
+| Controls | Controller dead zones, face button layout, stick swaps, motion input, the mouse stylus and keyboard bindings ([window and input](runtime.md#window-and-input)) |
+| Appearance | The menu's theme, corners, transparency and blur, and whether the guest pauses while the menu is open |
+| Console | The NAND's language, country, initial setup, parental controls and GamePad rumble |
+| Advanced | Compatibility mode, shader waiting, GPU texture conversion, unsigned titles, internet access, import tracing, the wireframe and draw mask [debug views](graphics.md#debug-views), [Discord Rich Presence](#discord-rich-presence) and the shader cache |
+
+## Performance overlay
+
+Show the overlay in either of two ways:
+
+- Press **F3** while a title runs in the Cafe window.
+- Turn on **Settings → Graphics → Performance overlay**.
+
+It samples guest GX2 swaps every half second. FPS, frame time and the percentiles describe guest
+rendering, independent of the window's refresh rate. The overlay does not measure when a frame
+reaches the display.
+
+The same page chooses what the overlay shows and which corner it sits in. By default it shows
+FPS, average and longest frame time, the frame time graph and the details.
+
+| Item | Shows |
+| --- | --- |
+| FPS | Frames per second over the sample |
+| Frame time | Average and longest time between swaps over the sample |
+| 1% low | The 99th percentile frame time (nearest rank) over the last 120 swaps, and the frame rate it equals. Off by default |
+| Frame time graph | The time of each of the last 120 swaps |
+| GPU time | Average GPU time per frame, summed over the command buffers the frame submitted, from timestamp queries. Off by default |
+| Details | Draw calls, transfers, shader and pipeline activity and the output size |
+
+GPU time notes:
+
+- It is counted in the frame that harvests the result, so it can trail by a frame.
+- It shows a dash when the device has no timestamps or `RECOMP_VK_DISABLE_OPTIONAL=1` is set.
+- Showing the overlay for the first time starts the GPU timestamp queries, which then run until the
+  title exits.
+
+### Details rows
+
+These are averages per frame:
+
+- Draw count
+- Draw-thread CPU time
+- Elapsed draw time
+- Recorder waits
+- Readback waits
+- Submission count
+
+These timings can overlap. They measure host work and waits, not GPU execution time. The last row
+counts new shader stages, pipelines and deferred draws over the sampling interval. For per-frame
+logs, set `RECOMP_LATTE_FRAME_STATS=1`.
+
+## Audio
+
+**Settings → Audio** has the volumes (master, TV and GamePad), the muting options, and these output
+choices:
+
+| Setting | Effect |
+|---|---|
+| Latency | How much mixed audio waits in the output queue. See the table below. Applies at once |
+| Resampling | How a voice played at a different rate is interpolated. Linear is the default. Cubic follows the samples' curve more closely and delays the voice by one source sample. A voice a title sets to no interpolation stays unfiltered. Applies at once |
+| Play | The TV's mix, the GamePad's mix or both summed (the default). Applies at once |
+| Output device | Part of a playback device's name, in any case. Empty uses the system default, as does a name that matches nothing. The log lists the names the host finds when it opens audio. Needs a restart |
+
+Latency levels:
+
+| Level | Queued audio |
+|---|---|
+| Low | 25 ms, or 20 ms plus one device buffer, whichever is more |
+| Normal (the default) | 50 ms, or 45 ms plus one device buffer |
+| High | 100 ms, or 95 ms plus one device buffer |
+
+Low answers sooner and can crackle when the host stalls. High survives stalls at the cost of delay.
+
+`RECOMP_AUDIO_LATENCY`, `RECOMP_AUDIO_RESAMPLER`, `RECOMP_AUDIO_DEVICE` and `RECOMP_AUDIO_OUTPUT`
+set the same choices from the environment and win over the settings
+([environment](runtime.md#environment-variables)).
+
+## Discord Rich Presence
+
+Sharing is off by default. To turn it on, open **Settings → Advanced → Discord Rich Presence** and
+enable **Share activity**.
+
+Cafe uses its own built-in application ID, so no setup in the Discord Developer Portal, token or
+client secret is needed.
+
+Cafe connects to the local Discord desktop client and retries if it is closed.
+
+| State | Shown |
+|---|---|
+| Until the first frame | "Browsing the library" |
+| After the first frame | The running title's name and elapsed play time |
+| The guest switches titles, for example from HOME Menu | The name follows within a few seconds |
+| **Share activity** turned off | Disconnects immediately |
+
+## Using `rpxrecomp` by hand
+
+Run it inside `scripts/shell.sh` (or `make shell`).
+
+```sh
+# Build one title directory. Title directories default to --gx2 real --coreinit all
+# when the OS title is present.
+target/release/rpxrecomp build/dumps/console/storage_mlc01/sys/title/00050010/10047100 \
+    -o build/recomp/bundles/set --nand --clean
+build/recomp/bundles/set/set
+
+# A bare RPX works too, and builds unless you pass --no-build
+target/release/rpxrecomp path/to/title.rpx -o build/recomp/title
+build/recomp/title/app
+
+# Print the checksum Cemu's graphic packs name in moduleMatches, for each module
+target/release/rpxrecomp checksum path/to/title.rpx
+```
+
+### What a bundle holds
+
+| Path | Contents |
+|---|---|
+| `set.so` | The recompiled program, named after the RPX, with the title ID compiled in |
+| `set` | Launcher script: `build/recomp/host/cafe <bundle>/set.so` |
+| `vol` | Per-bundle copy of `/vol`. Left out with `--nand` |
+| `build` | Generated C, section images, objects and the Makefile. Removed with `--clean` |
+
+The host program `cafe` holds the runtime. `runtime/host.mk` builds it once into `build/recomp/host`
+(or `HOST=...`). It takes a bundle directory or a `.so`.
+
+### CPU levels
+
+The generated code is built for the highest x86-64 level the building CPU runs:
+
+| Level | Features |
+|---|---|
+| `x86-64-v3` | AVX2, FMA |
+| `x86-64-v2` | |
+| Baseline | |
+
+- Every level gives the same results.
+- To build bundles for another machine, set `MARCH`, for example `MARCH=-march=x86-64 make system`
+  for any x86-64 CPU.
+- The host refuses to load a program built for a level its CPU lacks.
+
+On arm64 Linux, including the Steam Frame:
+
+- The host and bundles use `-march=armv8-a+lse` when the build CPU supports Large System Extensions
+  (LSE).
+- Otherwise bundles use `-march=armv8-a` and the host uses the compiler default.
+- For machines without LSE, build both from scratch with `MARCH=-march=armv8-a`.
+- Set `MARCH=` to use compiler defaults for both.
+
+### Profile-guided optimization
+
+With GCC on Linux, a bundle can be rebuilt from a profile of how the title runs. The `.so` is named
+after the RPX, and the host must already be built. Objects do not depend on `PGO`, so both builds
+take `-B`.
+
+1. Generate the bundle with `--no-build`:
+
+   ```sh
+   target/release/rpxrecomp build/dumps/console/storage_mlc01/sys/title/00050010/10047100 \
+       -o build/recomp/bundles/set --nand --no-build
+   ```
+
+2. Build it instrumented:
+
+   ```sh
+   make -C build/recomp/bundles/set/build -j$(nproc) -B PGO=generate ../set.so
+   ```
+
+3. Run the parts that matter and quit normally:
+
+   ```sh
+   build/recomp/host/cafe build/recomp/bundles/set
+   ```
+
+4. Rebuild from the profile:
+
+   ```sh
+   make -C build/recomp/bundles/set/build -j$(nproc) -B PGO=use ../set.so
+   ```
+
+To go back, rebuild `../set.so` with `-B` and without `PGO`.
+
+The profile files:
+
+- The instrumented program writes `.gcda` files into the `build` directory it was built in when it
+  exits, so do not move the bundle in between.
+- Each further run adds to them. Delete them to start a fresh profile.
+- `PGO=use` stops if it finds none.
+
+> [!WARNING]
+> GCC silently ignores the profile of a function whose code changed. Delete the `.gcda` files and
+> train again after regenerating the bundle or changing the compiler or `OPT`.
+
+Cost and gain, for the Wii U Menu:
+
+| Item | Result |
+|---|---|
+| Instrumented build | 6 minutes and up to 5.2 GiB of memory |
+| Rebuild | 4 minutes |
+| Default `-O2` build | 5 minutes |
+| Training and measurement | Trained on one Menu run from startup to frame 1,500 and measured on frames 1,200-1,499 of other runs, the rebuilt Menu used 7% less guest CPU time than the default build |
+
+- Both builds use link-time optimization.
+- The instrumented program runs slower.
+- Code the profile never reached is optimized for size, so parts of the title the profile run did
+  not reach can get slower.
+
+### Title directories
+
+- **Title ID.** It comes from `code/app.xml`, or from the directory path (`<high>/<low>`).
+- **Storage root.** The directory four levels above the title, the one that holds `sys/title`.
+  `--storage <dir>` names another.
+- **Title libraries.** The title's own `.rpl` files are recompiled with the program. The exception is
+  the OS title, whose `.rpl` files are the system libraries the runtime implements.
+- **Keyboard libraries.** `erreula.rpl`, `swkbd.rpl` and `nsyskbd.rpl` come from the OS title's `code`
+  directory. The build looks in the storage, then beside it on the system volume (`system` in the
+  dumps, `slc` in a virtual NAND). `--system-libs <dir>` names another place.
+- **Other OS libraries.** Other libraries from there are recompiled when the title uses them, if they
+  are PowerPC code over coreinit or send their IOSU requests to devices the runtime emulates
+  (`proc_ui`, `sysapp`, `nn_act` and the rest of the list in `src/title.rs`).
+- **Sound.** `snd_user.rpl` supplies the AXFX effects and uses the host's AX mixer for `snd_core`
+  imports.
+- **`--coreinit all`.** Titles can also use the OS libraries for temporary files, NFC, USB HID,
+  network sockets, curl and Wii compatibility. Network and device availability still depend on
+  the emulated IOSU services. Titles importing GamePad virtual surround use the `DRCVS_` functions
+  from `snd_core.rpl` alongside the host mixer. Rebuild existing bundles to include these libraries.
+- **`vol` without `--nand`.** An existing `vol` is kept, because the program writes its saves there.
+  Delete it to copy fresh data. On btrfs and XFS the copies share data with the dump.
+- **Rebuilds.** Generated files are rewritten only when they change, so a build without `--clean`
+  recompiles only the objects that changed. `--no-build` stops before `make`.
+
+### Homebrew
+
+Build a standalone devkitPPC or wut RPX into its own bundle directory.
+
+- For OSScreen, include the dumped coreinit library with `--coreinit all`.
+- For programs using GX2, add `--gx2 real`.
+
+```sh
+target/release/rpxrecomp demo.rpx --coreinit all \
+    --system-libs build/dumps/console/system/title/00050010/1000400a/code \
+    -o build/recomp/bundles/demo
+build/recomp/host/cafe build/recomp/bundles/demo
+```
+
+Opening Cafe without arguments also lists these bundles by RPX name. Each starts directly
+without a NAND title installation. List extra RPLs after the RPX as described in
+[Libraries loaded at run time](#libraries-loaded-at-run-time).
+
+#### Homebrew tests
+
+`cargo test --test homebrew` builds and analyzes the fixtures when devkitPPC, wut and
+`elf2rpl` are available. Otherwise the test skips.
+
+With `DEVKITPRO` set and the toolchain on your PATH, run the test and build runnable copies of the
+fixtures with:
+
+```sh
+cargo test --test homebrew
+bash tests/homebrew/build.sh build/homebrew
+```
+
+If the toolchain lives in a separate Nix dev shell, set `WIIU_FLAKE` to its flake reference
+when running the Cargo test. The test runs the fixture build inside that shell.
+
+### Libraries loaded at run time
+
+A program that loads libraries with `OSDynLoad` can have them recompiled with it. List them after the
+program:
+
+```sh
+rpxrecomp set.rpx erreula.rpl -o out
+```
+
+- Each library is placed after the previous module.
+- Its entry point runs on first load.
+- Its exports are found by name.
+- A library you leave out resolves to host functions or logging stubs.
+
+## Options
+
+| Option | Effect |
+|---|---|
+| `--nand` | Leave out `vol`. The title runs on the virtual NAND |
+| `--clean` | Remove build intermediates when done |
+| `--no-build` | Generate the sources and stop before `make` |
+| `--storage <dir>` | Storage root, if it is not four levels above the title |
+| `--system-libs <dir>` | Where to find the OS title's libraries |
+| `--gx2 real\|hle` | `real` runs GX2 and TCL's AddrLib as recompiled PowerPC and sends the hardware's command packets to the host. It is the default for title directories whose OS title has `gx2.rpl` and `tcl.rpl`. `hle` uses the HLE GX2 layer. See [Graphics](graphics.md) |
+| `--coreinit <export,...>` | Recompile the OS title's `coreinit.rpl` and bind the listed exports to it. `all` binds every export. See [System boot](system.md) |
+| `--slot root\|master\|hbm\|error\|overlay` | The guest process the program runs as. Default: `root` for `root.rpx`, `master` for everything else. Each slot has its own 4 GiB guest address space at `(slot + 1) << 32`, which the generated code uses as a constant |
+| `--trace-pc` | Make the generated code record the guest address of each instruction in the context |
+| `--process <name> ...` | With `rpxrecomp iosu`: which IOSU processes to build. See [IOSU processes](runtime.md#iosu-processes) |
+| `--listing <file>` | With `rpxrecomp iosu`: write the instructions the analysis reached, and build nothing |
+
+`rpxrecomp --help` has the rest.
+
+## Windows
+
+Cafe and the bundles cross-compile for Windows x86-64 from Linux. The recompiler itself still runs
+on Linux.
+
+`scripts/windows.sh` runs a command with:
+
+- Nix's MinGW-w64 GCC.
+- The host's libraries (Qt 6, SDL3, shaderc, OpenSSL, FFmpeg and their dependencies) from MSYS2's
+  `mingw64` repository. On first use it downloads them, checks them against the repository's database
+  and unpacks them into `build/windows/sysroot`.
+
+It also writes a CMake toolchain file for Cafe's interface, whose Qt build tools come from Nix's Qt
+for Linux. The QML is compiled when it loads, since Nix's Qt can be a patch release behind MSYS2's.
+
+```sh
+# The host: build/windows/host/cafe.exe and its import library libcafe.dll.a
+scripts/windows.sh make -f $PWD/runtime/host.mk HOST=$PWD/build/windows/host JOBS=8 -j8
+
+# A bundle: recompile without building, then link app.dll against the Windows host
+target/release/rpxrecomp demo.rpx --coreinit all \
+    --system-libs build/dumps/console/system/title/00050010/1000400a/code \
+    -o build/windows/bundles/demo --no-build
+scripts/windows.sh make -C build/windows/bundles/demo HOST=$PWD/build/windows/host app.dll
+
+# Run it under Nix's Wine, with the MSYS2 DLLs on its path
+scripts/windows.sh wine build/windows/host/cafe.exe build/windows/bundles/demo
+```
+
+### System titles
+
+System titles build the same way:
+
+1. Generate IOSU, root and each title's sources with `--no-build` next to the host, as in
+   `build/recomp`.
+2. Run `scripts/windows.sh make -C <directory> HOST=$PWD/build/windows/host` in each.
+
+With no argument, `cafe.exe` lists the titles in `bundles` beside its own folder.
+
+### Running under Wine
+
+- Qt's Windows platform plugin calls `WcsCreateIccProfile`, which Wine's `mscms.dll` does not
+  implement, so Cafe's window needs a stand-in for it. The bare SDL window (`CAFE_UI=sdl`) does not.
+- Nix's Wine does not pass `SDL_*` or `QT_*` variables to the program, so
+  `SDL_VIDEO_DRIVER=offscreen` has no effect there. For a headless run, use a virtual compositor.
+
+### Running on Windows
+
+- Copy `cafe.exe` with the DLLs it imports from `build/windows/sysroot/mingw64/bin` and
+  `libmcfgthread-2.dll` from Nix's mcfgthread.
+- Keep `bin` and `share/qt6` together as in the sysroot: Qt finds its plugins and QML modules from
+  where `Qt6Core.dll` is.
+- The NAND, logs and caches default to folders under `%LOCALAPPDATA%\rpxrecomp`.
+
+What differs from Linux and what is not ported is listed in
+[Host platforms](internals.md#host-platforms).

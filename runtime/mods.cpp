@@ -1,0 +1,612 @@
+#include "mods.h"
+#include "clock.h"
+#include "platform.h"
+#define RECOMP_MOD_HOST
+#include "recomp_mod_abi.h"
+#include <algorithm>
+#include <bit>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <sstream>
+
+namespace fs = std::filesystem;
+namespace mods {
+namespace {
+std::string trim(std::string s) {
+  auto ws = [](unsigned char c) { return std::isspace(c); };
+  while (!s.empty() && ws(s.front()))
+    s.erase(s.begin());
+  while (!s.empty() && ws(s.back()))
+    s.pop_back();
+  return s;
+}
+std::string unquote(std::string s) {
+  s = trim(s);
+  if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') ||
+                        (s.front() == '\'' && s.back() == '\'')))
+    return s.substr(1, s.size() - 2);
+  return s;
+}
+bool number(std::string s, uint64_t &v, int base = 0) {
+  s = trim(s);
+  if (s.empty() || s.front() == '-')
+    return false;
+  if (base == 0 && s.size() > 2 && s[0] == '0' &&
+      (s[1] == 'x' || s[1] == 'X')) {
+    s.erase(0, 2);
+    base = 16;
+  }
+  if (base == 0)
+    base = 10;
+  try {
+    size_t n = 0;
+    v = std::stoull(s, &n, base);
+    return n == s.size();
+  } catch (...) {
+    return false;
+  }
+}
+bool address(std::string s, uint32_t &out) {
+  if (s.starts_with("0x") || s.starts_with("0X"))
+    s.erase(0, 2);
+  uint64_t v;
+  if (!std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isxdigit(c); }) ||
+      !number(s, v, 16) || v > UINT32_MAX)
+    return false;
+  out = (uint32_t)v;
+  return true;
+}
+bool mod_path(const std::string &dir, std::string s, std::string &out) {
+  std::replace(s.begin(), s.end(), '\\', '/');
+  fs::path p(s);
+  if (s.empty() || s.front() == '/' || s.find(':') != std::string::npos ||
+      s.find('\0') != std::string::npos || std::find(p.begin(), p.end(), "..") != p.end())
+    return false;
+  out = (fs::path(dir) / p).lexically_normal().string();
+  return true;
+}
+bool parse_bytes(std::string v, std::vector<uint8_t> &b) {
+  v = unquote(trim(v));
+  std::string digits;
+  for (char c : v)
+    if (!std::isspace((unsigned char)c))
+      digits += c;
+  if (digits.empty() || digits.size() % 2)
+    return false;
+  for (size_t i = 0; i < digits.size(); i += 2) {
+    auto hex = [](char c) -> int {
+      if (c >= '0' && c <= '9')
+        return c - '0';
+      if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+      if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+      return -1;
+    };
+    int a = hex(digits[i]), z = hex(digits[i + 1]);
+    if (a < 0 || z < 0)
+      return false;
+    b.push_back((a << 4) | z);
+  }
+  return true;
+}
+bool patch_value(std::string s, std::vector<uint8_t> &b) {
+  s = trim(s);
+  for (const char *type : {"u8:", "u16:", "u32:"})
+    if (s.rfind(type, 0) == 0) {
+      unsigned bits = type[1] == '8' ? 8 : type[1] == '1' ? 16 : 32;
+      uint64_t v;
+      if (!number(s.substr(strlen(type)), v) || v > ((uint64_t(1) << bits) - 1))
+        return false;
+      for (int i = bits - 8; i >= 0; i -= 8)
+        b.push_back((v >> i) & 255);
+      return true;
+    }
+  if (s.rfind("f32:", 0) == 0) {
+    try {
+      size_t n = 0;
+      float f = std::stof(trim(s.substr(4)), &n);
+      if (n != trim(s.substr(4)).size())
+        return false;
+      uint32_t v = std::bit_cast<uint32_t>(f);
+      for (int i = 24; i >= 0; i -= 8)
+        b.push_back(v >> i);
+      return true;
+    } catch (...) {
+      return false;
+    }
+  }
+  return parse_bytes(s, b);
+}
+} // namespace
+bool parse_manifest(const std::string &path, const std::string &dir, Mod &out,
+                    std::string &error) {
+  std::ifstream f(path);
+  if (!f) {
+    error = "cannot open manifest";
+    return false;
+  }
+  Mod m;
+  m.dir = dir;
+  m.id = fs::path(dir).filename().string();
+  m.name = m.id;
+  enum { Other, ModSection, Patches, Hooks } section = Other;
+  std::string line;
+  size_t lineno = 0;
+  while (std::getline(f, line)) {
+    ++lineno;
+    char quote = 0;
+    for (size_t i = 0; i < line.size(); ++i) {
+      if (quote) {
+        if (line[i] == quote)
+          quote = 0;
+      } else if (line[i] == '"' || line[i] == '\'') {
+        quote = line[i];
+      } else if (line[i] == '#') {
+        line.erase(i);
+        break;
+      }
+    }
+    line = trim(line);
+    if (line.empty())
+      continue;
+    if (line.front() == '[' && line.back() == ']') {
+      auto sec = trim(line.substr(1, line.size() - 2));
+      section = sec == "mod"            ? ModSection
+                : sec == "code_hooks"   ? Hooks
+                : sec == "data_patches" ? Patches
+                                        : Other;
+      continue;
+    }
+    auto eq = line.find('=');
+    if (eq == std::string::npos) {
+      error = "invalid line " + std::to_string(lineno);
+      return false;
+    }
+    auto key = trim(line.substr(0, eq)), val = trim(line.substr(eq + 1));
+    if (section == Patches || section == Hooks) {
+      uint32_t addr;
+      if (!address(key, addr)) {
+        error = "invalid address at line " + std::to_string(lineno);
+        return false;
+      }
+      if (section == Hooks) {
+        if (trim(unquote(val)).empty()) {
+          error = "missing hook label at line " + std::to_string(lineno);
+          return false;
+        }
+        m.code_hooks.push_back(addr);
+        continue;
+      }
+      DataPatch p{addr, {}};
+      if (!patch_value(val, p.bytes)) {
+        error = "invalid patch value at line " + std::to_string(lineno);
+        return false;
+      }
+      m.data_patches.push_back(std::move(p));
+      continue;
+    }
+    if (section != ModSection)
+      continue;
+    auto s = unquote(val);
+    uint64_t n = 0;
+    if (key == "name")
+      m.name = s;
+    else if (key == "enabled") {
+      if (val != "true" && val != "false") {
+        error = "invalid enabled value";
+        return false;
+      }
+      m.enabled = val == "true";
+    } else if (key == "priority") {
+      try {
+        size_t z = 0;
+        long long v = std::stoll(val, &z, 10);
+        if (z != val.size() || v < INT32_MIN || v > INT32_MAX)
+          throw 1;
+        m.priority = (int32_t)v;
+      } catch (...) {
+        error = "invalid priority";
+        return false;
+      }
+    } else if (key == "refresh_hz") {
+      if (!number(val, n) || n > UINT32_MAX) {
+        error = "invalid refresh_hz";
+        return false;
+      }
+      m.refresh_hz = (uint32_t)n;
+    } else if (key == "title_ids") {
+      val = trim(val);
+      if (val.size() >= 2 && val.front() == '[' && val.back() == ']')
+        val = val.substr(1, val.size() - 2);
+      std::stringstream ss(val);
+      std::string item;
+      while (std::getline(ss, item, ',')) {
+        item = unquote(item);
+        if (item.rfind("0x", 0) == 0 || item.rfind("0X", 0) == 0)
+          item.erase(0, 2);
+        if (item.size() != 16 || !number(item, n, 16)) {
+          error = "invalid title_ids";
+          return false;
+        }
+        m.title_ids.push_back(n);
+      }
+    } else if (key == "plugin") {
+      if (!mod_path(dir, s, m.plugin_path)) {
+        error = "invalid plugin path";
+        return false;
+      }
+    } else if (key == "patches" || key == "code_hooks") {
+      if (val.starts_with('[') && val.ends_with(']'))
+        val = trim(val.substr(1, val.size() - 2));
+      else if (val.starts_with('[') || val.ends_with(']')) {
+        error = "invalid " + key + " list";
+        return false;
+      }
+      if (val.empty() || val.back() == ',') {
+        error = "empty item in " + key;
+        return false;
+      }
+      std::stringstream items(val);
+      std::string item;
+      while (std::getline(items, item, ',')) {
+        item = unquote(item);
+        if (key == "patches") {
+          std::string path;
+          if (!mod_path(dir, item, path)) {
+            error = "invalid patch path";
+            return false;
+          }
+          m.patches.push_back(std::move(path));
+        } else {
+          uint32_t addr;
+          if (!address(item, addr)) {
+            error = "invalid code_hooks address";
+            return false;
+          }
+          m.code_hooks.push_back(addr);
+        }
+      }
+    }
+  }
+  std::sort(m.code_hooks.begin(), m.code_hooks.end());
+  m.code_hooks.erase(std::unique(m.code_hooks.begin(), m.code_hooks.end()),
+                     m.code_hooks.end());
+  out = std::move(m);
+  error.clear();
+  return true;
+}
+std::string default_mods_dir(const std::string &nand_root) {
+  const char *p = std::getenv("RECOMP_MODS_DIR");
+  if (p && *p)
+    return p;
+  return nand_root.empty() ? std::string() : nand_root + "/mods";
+}
+std::vector<Mod> discover_all_mods(const std::string &root,
+                                   std::vector<std::string> *warnings) {
+  std::vector<Mod> out;
+  std::error_code ec;
+  for (fs::directory_iterator i(root, ec), end; i != end && !ec;
+       i.increment(ec)) {
+    if (!i->is_directory(ec))
+      continue;
+    auto d = i->path();
+    auto mf = d / "mod.toml";
+    if (!fs::is_regular_file(mf, ec)) {
+      ec.clear();
+      continue;
+    }
+    Mod m;
+    std::string error;
+    if (!parse_manifest(mf.string(), d.string(), m, error)) {
+      auto message = "mods: skipping " + mf.string() + ": " + error;
+      if (warnings)
+        warnings->push_back(message);
+      else
+        std::fprintf(stderr, "%s\n", message.c_str());
+      continue;
+    }
+    auto content = d / "content";
+    if (fs::is_directory(content, ec))
+      m.content_dir = content.string();
+    ec.clear();
+    out.push_back(std::move(m));
+  }
+  std::sort(out.begin(), out.end(), [](auto &a, auto &b) {
+    return a.priority != b.priority ? a.priority < b.priority : a.id < b.id;
+  });
+  return out;
+}
+
+std::vector<Mod> discover_mods(const std::string &root, uint64_t title_id) {
+  auto out = discover_all_mods(root);
+  std::erase_if(out, [title_id](const Mod &m) {
+    return !m.enabled ||
+           (title_id && std::find(m.title_ids.begin(), m.title_ids.end(),
+                                  title_id) == m.title_ids.end());
+  });
+  return out;
+}
+
+bool range_in_sections(const RecompSection *sections, uint32_t count,
+                       uint32_t addr, uint32_t len) {
+  const uint64_t end = uint64_t(addr) + len;
+  if (!sections || !len || end > (1ull << 32))
+    return false;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto &s = sections[i];
+    if (addr >= s.addr && end <= uint64_t(s.addr) + s.size)
+      return true;
+  }
+  return false;
+}
+
+size_t apply_data_patches(const std::vector<Mod> &mods, const RecompBundle &bundle,
+                          uint8_t *mem, std::vector<std::string> *warnings) {
+  size_t applied = 0;
+  for (const auto &mod : mods) {
+    for (const auto &patch : mod.data_patches) {
+      if (!mem || patch.bytes.size() > UINT32_MAX ||
+          !range_in_sections(bundle.sections, bundle.section_count, patch.addr,
+                             patch.bytes.size())) {
+        char detail[96];
+        std::snprintf(detail, sizeof detail, "invalid patch at 0x%08x (%zu bytes)",
+                      patch.addr, patch.bytes.size());
+        auto message = mod.id + ": " + detail;
+        if (warnings)
+          warnings->push_back(message);
+        else
+          std::fprintf(stderr, "mods: %s\n", message.c_str());
+        continue;
+      }
+      std::memcpy(mem + patch.addr, patch.bytes.data(), patch.bytes.size());
+      ++applied;
+    }
+  }
+  return applied;
+}
+
+namespace {
+// The clock is shared. Removing a title restores the most recent remaining request.
+std::mutex refresh_lock;
+std::vector<std::pair<const Session *, uint32_t>> requests;
+uint32_t original_hz;
+
+void refresh(const Session *session, bool active, uint32_t hz = 0) {
+  std::lock_guard lock(refresh_lock);
+  if (requests.empty()) {
+    if (!active)
+      return;
+    original_hz = guest_clock::refresh_hz_from_env()
+                      ? guest_clock::refresh_hz() : guest_clock::kDefaultRefreshHz;
+  }
+  std::erase_if(requests, [session](auto &r) { return r.first == session; });
+  if (active)
+    requests.emplace_back(session, hz);
+  guest_clock::set_refresh_hz(requests.empty() ? original_hz : requests.back().second);
+}
+} // namespace
+
+struct Session::State {
+  const RecompBundle &bundle;
+  uint8_t *mem;
+  std::vector<Mod> mods;
+  RecompModHost host{};
+  std::vector<decltype(&recomp_mod_shutdown)> shutdowns;
+  std::mutex lock;
+  std::vector<std::pair<RecompModVblankCallback, void *>> callbacks;
+  struct InstalledHook {
+    const RecompHook *entry;
+    ppc_func_t *previous;
+  };
+  std::vector<InstalledHook> installed;
+  bool stopped = false;
+  size_t dispatches = 0;
+  bool initializing = false;
+  std::optional<uint32_t> pending_hz;
+  ppc_func_t **table = nullptr;
+  uint32_t base = 0, size = 0;
+
+  void finish_shutdown() {
+    for (auto it = shutdowns.rbegin(); it != shutdowns.rend(); ++it)
+      (*it)();
+  }
+
+  State(const RecompBundle &bundle, uint8_t *mem, std::vector<Mod> mods)
+      : bundle(bundle), mem(mem), mods(std::move(mods)) {}
+
+  uint8_t *checked(uint32_t addr, uint32_t len) {
+    return mem && range_in_sections(bundle.sections, bundle.section_count, addr, len)
+               ? mem + addr : nullptr;
+  }
+};
+
+Session::Session() = default;
+Session::~Session() { shutdown(); }
+
+void Session::activate_for_bundle(const RecompBundle &bundle, uint8_t *mem,
+                                  ppc_func_t **table, uint32_t base,
+                                  uint32_t size, std::vector<Mod> mods) {
+  shutdown();
+  state = std::make_unique<State>(bundle, mem, std::move(mods));
+  auto &s = *state;
+  s.table = table;
+  s.base = base;
+  s.size = size;
+  s.host = {
+      RECOMP_MOD_ABI_VERSION, sizeof(RecompModHost), bundle.title_id,
+      bundle.mem_base, this,
+      [](void *ctx, uint32_t addr, void *dst, uint32_t len) {
+        auto src = static_cast<Session *>(ctx)->state->checked(addr, len);
+        if (!src || !dst)
+          return false;
+        std::memcpy(dst, src, len);
+        return true;
+      },
+      [](void *ctx, uint32_t addr, const void *src, uint32_t len) {
+        auto dst = static_cast<Session *>(ctx)->state->checked(addr, len);
+        if (!src || !dst)
+          return false;
+        std::memcpy(dst, src, len);
+        return true;
+      },
+      [](void *ctx, PPCContext *c, uint32_t addr) {
+        auto &s = *static_cast<Session *>(ctx)->state;
+        if (!c || !s.table || addr < s.base || (addr & 3) ||
+            (addr - s.base) / 4 >= s.size / 4)
+          return false;
+        auto fn = s.table[(addr - s.base) / 4];
+        if (!fn)
+          return false;
+        fn(c);
+        return true;
+      },
+      [](void *ctx, const char *name) -> uint32_t {
+        auto &b = static_cast<Session *>(ctx)->state->bundle;
+        for (uint32_t i = 0; name && i < b.link_count; ++i)
+          if (!std::strcmp(b.links[i].name, name))
+            return b.links[i].addr;
+        return 0;
+      },
+      [](void *ctx, uint32_t hz) {
+        auto session = static_cast<Session *>(ctx);
+        auto &s = *session->state;
+        std::lock_guard lock(s.lock);
+        if (s.initializing)
+          s.pending_hz = hz;
+        else if (!s.stopped)
+          refresh(session, true, hz);
+      },
+      [](void *ctx, RecompModVblankCallback fn, void *user) {
+        auto &s = *static_cast<Session *>(ctx)->state;
+        std::lock_guard lock(s.lock);
+        if (!fn || s.stopped)
+          return false;
+        s.callbacks.emplace_back(fn, user);
+        return true;
+      },
+      [](void *, const char *message) {
+        if (message)
+          std::fprintf(stderr, "mods: %s\n", message);
+      },
+      [](void *ctx, uint32_t addr, ppc_func_t *replacement, ppc_func_t **out_orig) {
+        auto session = static_cast<Session *>(ctx);
+        if (!session || !session->state)
+          return false;
+        auto &s = *session->state;
+        std::lock_guard lock(s.lock);
+        const auto &b = s.bundle;
+        if (!s.initializing || s.stopped || !replacement || !b.hooks || !b.hook_count)
+          return false;
+        const auto end = b.hooks + b.hook_count;
+        auto entry = std::lower_bound(b.hooks, end, addr,
+            [](const RecompHook &hook, uint32_t value) { return hook.addr < value; });
+        if (entry == end || entry->addr != addr || !entry->slot || !entry->orig)
+          return false;
+        s.installed.push_back({entry, *entry->slot});
+        if (out_orig)
+          *out_orig = *entry->slot;
+        *entry->slot = replacement;
+        return true;
+      }};
+
+  if (!guest_clock::refresh_hz_from_env()) {
+    for (auto it = s.mods.rbegin(); it != s.mods.rend(); ++it)
+      if (it->refresh_hz) {
+        refresh(this, true, it->refresh_hz);
+        break;
+      }
+  }
+  reapply_patches();
+  for (auto &mod : s.mods) {
+    if (mod.plugin_path.empty())
+      continue;
+    // As with program bundles, keep the library mapped for the host's lifetime.
+    void *lib = platform::library_open(mod.plugin_path);
+    auto init = lib ? reinterpret_cast<decltype(&recomp_mod_init)>(
+                          platform::library_symbol(lib, "recomp_mod_init")) : nullptr;
+    if (!init) {
+      std::fprintf(stderr, "mods: cannot load %s: %s\n", mod.plugin_path.c_str(),
+                   platform::library_error().c_str());
+      continue;
+    }
+    // Publish a plugin's requests only if it accepts the host ABI.
+    std::unique_lock lock(s.lock);
+    const auto before = s.callbacks.size();
+    const auto hooks_before = s.installed.size();
+    s.initializing = true;
+    s.pending_hz.reset();
+    lock.unlock();
+    bool accepted = init(&s.host);
+    lock.lock();
+    s.initializing = false;
+    if (!accepted) {
+      s.callbacks.resize(before);
+      while (s.installed.size() > hooks_before) {
+        auto &hook = s.installed.back();
+        *hook.entry->slot = hook.previous;
+        s.installed.pop_back();
+      }
+      std::fprintf(stderr, "mods: %s rejected initialization\n", mod.plugin_path.c_str());
+      continue;
+    }
+    if (s.pending_hz)
+      refresh(this, true, *s.pending_hz);
+    lock.unlock();
+    if (auto fn = platform::library_symbol(lib, "recomp_mod_shutdown"))
+      s.shutdowns.push_back(reinterpret_cast<decltype(&recomp_mod_shutdown)>(fn));
+  }
+}
+
+void Session::reapply_patches() {
+  apply_data_patches(state->mods, state->bundle, state->mem);
+}
+
+void Session::on_vblank(uint64_t frame) {
+  if (!state)
+    return;
+  decltype(state->callbacks) callbacks;
+  {
+    std::lock_guard lock(state->lock);
+    if (state->callbacks.empty())
+      return;
+    callbacks = state->callbacks;
+    ++state->dispatches;
+  }
+  for (auto [fn, user] : callbacks)
+    fn(frame, user);
+  std::unique_lock lock(state->lock);
+  if (--state->dispatches == 0 && state->stopped) {
+    lock.unlock();
+    state->finish_shutdown();
+  }
+}
+
+void Session::shutdown() {
+  if (!state)
+    return;
+  {
+    std::lock_guard lock(state->lock);
+    if (state->stopped)
+      return;
+    state->stopped = true;
+    state->callbacks.clear();
+    for (const auto &hook : state->installed)
+      *hook.entry->slot = hook.entry->orig;
+    state->installed.clear();
+    refresh(this, false);
+    // A callback may itself trigger process exit. Let the last dispatch
+    // finish before plugins free their callback data, without blocking exit.
+    if (state->dispatches)
+      return;
+  }
+  state->finish_shutdown();
+}
+} // namespace mods

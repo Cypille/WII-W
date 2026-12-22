@@ -1,0 +1,154 @@
+#include "logs.h"
+#include <QRegularExpression>
+#include <QTime>
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <mutex>
+#include <unistd.h>
+#ifdef Q_OS_WIN
+#include <io.h>
+#include <windows.h>
+#else
+#include <sys/socket.h>
+#endif
+
+namespace {
+constexpr size_t kKept = 2000;
+
+std::mutex lock;
+std::deque<std::pair<QString, QString>> pending; // time, text
+LogModel *model;
+bool wake_queued;
+
+void post(const QString &text) {
+    std::lock_guard guard(lock);
+    pending.emplace_back(QTime::currentTime().toString("HH:mm:ss"), text);
+    if (pending.size() > kKept) pending.pop_front();
+    if (model && !wake_queued) {
+        wake_queued = true;
+        QMetaObject::invokeMethod(model, "take", Qt::QueuedConnection);
+    }
+}
+
+void read_lines(int pipe_fd, int original_fd) {
+    QByteArray partial;
+    char buffer[4096];
+    while (true) {
+        const ssize_t count = read(pipe_fd, buffer, sizeof buffer);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return;
+        for (ssize_t done = 0; done < count;) {
+            const ssize_t written = write(original_fd, buffer + done, size_t(count - done));
+            if (written <= 0) break;
+            done += written;
+        }
+        partial.append(buffer, count);
+        for (qsizetype end; (end = partial.indexOf('\n')) >= 0; partial.remove(0, end + 1))
+            post(QString::fromUtf8(partial.left(end)).trimmed());
+        if (partial.size() > 65536) partial.clear();
+    }
+}
+} // namespace
+
+LogCapture::LogCapture() {
+    int fds[2];
+#ifdef Q_OS_WIN
+    // Descriptors do not carry over to a restarted host, which starts on the real stderr.
+    const char *inherited = nullptr;
+    original = _dup(STDERR_FILENO);
+    if (original < 0) return;
+    if (_pipe(fds, 65536, _O_BINARY | _O_NOINHERIT) != 0) {
+        close(original);
+        return;
+    }
+#else
+    // A restarted host inherits the real stderr through the environment, not our dead pipe.
+    const char *inherited = getenv("CAFE_STDERR_FD");
+    original = inherited ? atoi(inherited) : fcntl(STDERR_FILENO, F_DUPFD, 3);
+    if (original < 3 || fcntl(original, F_GETFD) < 0) return;
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) != 0) {
+        if (!inherited) close(original);
+        return;
+    }
+#endif
+    if (dup2(fds[1], STDERR_FILENO) < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        if (!inherited) close(original);
+        return;
+    }
+#ifdef Q_OS_WIN
+    // The commands Cafe starts would hold the pipe open, and the reader would never see its end.
+    SetHandleInformation(HANDLE(_get_osfhandle(STDERR_FILENO)), HANDLE_FLAG_INHERIT, 0);
+#endif
+    writer = fds[1];
+    if (!inherited) qputenv("CAFE_STDERR_FD", QByteArray::number(original));
+    reader = std::thread([fd = fds[0], output = original] {
+        read_lines(fd, output);
+        close(fd);
+    });
+}
+
+LogCapture::~LogCapture() {
+    if (!reader.joinable()) return;
+    while (dup2(original, STDERR_FILENO) < 0 && errno == EINTR) {}
+    // Drain queued lines before Qt shuts down, even if another writer duplicated stderr.
+#ifndef Q_OS_WIN
+    shutdown(writer, SHUT_WR);
+#endif
+    close(writer);
+    reader.join();
+    qunsetenv("CAFE_STDERR_FD");
+    close(original);
+}
+
+LogModel::LogModel(QObject *parent) : QAbstractListModel(parent) {
+    {
+        std::lock_guard guard(lock);
+        model = this;
+    }
+    take();
+}
+
+LogModel::~LogModel() {
+    std::lock_guard guard(lock);
+    model = nullptr;
+}
+
+void LogModel::take() {
+    std::deque<std::pair<QString, QString>> fresh;
+    {
+        std::lock_guard guard(lock);
+        fresh.swap(pending);
+        wake_queued = false;
+    }
+    if (fresh.empty()) return;
+    static const QRegularExpression problem("\\b(error|failed|fatal|crash)", QRegularExpression::CaseInsensitiveOption);
+    beginInsertRows({}, int(lines.size()), int(lines.size() + fresh.size() - 1));
+    for (auto &[time, text] : fresh) lines.push_back({time, text, problem.match(text).hasMatch()});
+    endInsertRows();
+    if (lines.size() > kKept) {
+        const int extra = int(lines.size() - kKept);
+        beginRemoveRows({}, 0, extra - 1);
+        lines.erase(lines.begin(), lines.begin() + extra);
+        endRemoveRows();
+    }
+}
+
+int LogModel::rowCount(const QModelIndex &parent) const { return parent.isValid() ? 0 : int(lines.size()); }
+
+QVariant LogModel::data(const QModelIndex &index, int role) const {
+    if (index.row() < 0 || index.row() >= rowCount()) return {};
+    const Line &line = lines[index.row()];
+    switch (role) {
+    case TimeRole: return line.time;
+    case TextRole: return line.text;
+    case ErrorRole: return line.error;
+    }
+    return {};
+}
+
+QHash<int, QByteArray> LogModel::roleNames() const {
+    return {{TimeRole, "time"}, {TextRole, "text"}, {ErrorRole, "error"}};
+}

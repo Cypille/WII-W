@@ -1,0 +1,234 @@
+#include "guestview.h"
+#include "remote.h"
+#include <QCoreApplication>
+#include <QFocusEvent>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QQuickWindow>
+#include <QSGSimpleTextureNode>
+#include <QtQuick/qsgtexture_platform.h>
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+namespace {
+const CafeUiHost *host;
+std::mutex active_lock;
+std::vector<GuestView *> views;
+std::atomic<bool> frame_pending{false};
+bool holding = false; // main thread
+} // namespace
+
+void GuestView::setHost(const CafeUiHost *value) { host = value; }
+
+QVariantMap GuestView::performance(bool show) {
+    CafeUiPerformance s;
+    if (host && host->performance) host->performance(show, &s);
+    if (!show) return {};
+
+    QVariantList history;
+    for (uint32_t i = 0; i < s.count; ++i) history.append(s.intervals[i] / 1e6);
+    QVariantMap result{{"history", history}, {"capacity", int(s.capacity)},
+                       {"width", int(frame.width)}, {"height", int(frame.height)}};
+    if (!s.elapsed) return result;
+    const double frames = s.frames, ms = frames * 1e6, mib = frames * 1048576;
+    result.insert({{"fps", frames * 1e9 / s.elapsed}, {"average", s.elapsed / ms},
+                   {"longest", s.longest / 1e6}, {"draws", s.draws / frames},
+                   {"cpu", s.draw_cpu / ms}, {"drawTime", s.draw_time / ms},
+                   {"wait", s.waits / ms}, {"readback", s.readback / ms},
+                   {"submits", s.submits / frames}, {"upload", s.uploaded / mib},
+                   {"download", s.downloaded / mib}, {"stages", double(s.stages)},
+                   {"pipelines", double(s.pipelines)}, {"cached", double(s.cached)},
+                   {"deferred", double(s.deferred)}, {"frames", frames}});
+    if (const uint64_t slowest = s.percentile(99)) result.insert({{"p99", slowest / 1e6}, {"low", 1e9 / slowest}});
+    if (s.gpu_time) result.insert("gpu", s.gpu_time / ms);
+    return result;
+}
+
+void GuestView::syncInput() {
+    if (auto *link = remote::Link::current(); link && link->connected()) link->input(hasInput());
+}
+
+bool GuestView::hasInput() {
+    std::lock_guard guard(active_lock);
+    return std::ranges::any_of(views, [](GuestView *view) { return view->focused && view->has_frame; });
+}
+
+GuestView::GuestView(QQuickItem *parent) : QQuickItem(parent) {
+    setFlag(ItemHasContents);
+    setAcceptedMouseButtons(Qt::LeftButton | Qt::RightButton);
+    std::lock_guard guard(active_lock);
+    views.push_back(this);
+}
+
+GuestView::~GuestView() {
+    releaseInput();
+    std::lock_guard guard(active_lock);
+    std::erase(views, this);
+    frame_pending = false; // a queued update for this view is dropped with it
+}
+
+void GuestView::frameReady() {
+    if (frame_pending.exchange(true)) return;
+    std::lock_guard guard(active_lock);
+    if (views.empty()) {
+        frame_pending = false;
+        return;
+    }
+    // One queued update per view, the last of which clears the pending flag.
+    for (GuestView *view : views)
+        QMetaObject::invokeMethod(view, [view, last = view == views.back()] {
+            if (last) frame_pending = false;
+            view->update();
+        }, Qt::QueuedConnection);
+}
+
+// The render loop is the basic one, so these run on the thread that owns the host's recorder.
+void GuestView::itemChange(ItemChange change, const ItemChangeData &value) {
+    if (change == ItemSceneChange && value.window) {
+        QQuickWindow *window = value.window;
+        connect(window, &QQuickWindow::beforeSynchronizing, this, &GuestView::compose, Qt::DirectConnection);
+        // Between these the render loop resizes the swapchain, which waits for the queue to idle, and
+        // then submits and presents the frame. Acquiring an image, which can wait on the display, is free.
+        connect(window, &QQuickWindow::afterAnimating, this, &GuestView::holdQueue, Qt::DirectConnection);
+        connect(window, &QQuickWindow::beforeFrameBegin, this, &GuestView::releaseQueue, Qt::DirectConnection);
+        connect(window, &QQuickWindow::beforeRendering, this, &GuestView::holdQueue, Qt::DirectConnection);
+        connect(window, &QQuickWindow::afterFrameEnd, this, &GuestView::releaseQueue, Qt::DirectConnection);
+    }
+    QQuickItem::itemChange(change, value);
+}
+
+void GuestView::focusInEvent(QFocusEvent *event) {
+    focused = true;
+    syncInput();
+    QQuickItem::focusInEvent(event);
+}
+
+void GuestView::focusOutEvent(QFocusEvent *event) {
+    focused = false;
+    releaseInput();
+    syncInput();
+    QQuickItem::focusOutEvent(event);
+}
+
+void GuestView::releaseInput() {
+    for (int key : std::as_const(held_keys)) host->key(host->user, key, false);
+    held_keys.clear();
+    cancelPointer();
+}
+
+void GuestView::setScreens(int value) {
+    if (value == screens_) return;
+    screens_ = value;
+    update();
+    emit screensChanged();
+}
+
+void GuestView::holdQueue() {
+    if (std::exchange(holding, true)) return;
+    host->lock_queue(host->user);
+    // Some paths out of a frame skip afterFrameEnd.
+    QMetaObject::invokeMethod(QCoreApplication::instance(), &GuestView::releaseQueue, Qt::QueuedConnection);
+}
+
+void GuestView::releaseQueue() {
+    if (!std::exchange(holding, false)) return;
+    host->unlock_queue(host->user);
+}
+
+void GuestView::compose() {
+    // The host's submits below lock the queue, so a hold left by a frame that did not end must go.
+    releaseQueue();
+    const qreal ratio = window()->effectiveDevicePixelRatio();
+    const uint32_t width = uint32_t(qRound(this->width() * ratio)), height = uint32_t(qRound(this->height() * ratio));
+    auto *link = remote::Link::current();
+    bool shown;
+    if (link && link->connected()) {
+        // The title runs in another process, which sends its picture as pixels.
+        if (width && height) link->want(uint32_t(screens_), width, height);
+        picture = link->frame(uint32_t(screens_));
+        picture_serial = link->serial(uint32_t(screens_));
+        frame.width = uint32_t(picture.width());
+        frame.height = uint32_t(picture.height());
+        shown = !picture.isNull();
+    } else {
+        picture = {};
+        picture_serial = 0;
+        shown = width && height && host->frame(host->user, uint32_t(screens_), width, height, &frame);
+    }
+    if (shown != has_frame) {
+        has_frame = shown;
+        syncInput();
+        QMetaObject::invokeMethod(this, &GuestView::liveChanged, Qt::QueuedConnection);
+    }
+}
+
+QSGNode *GuestView::updatePaintNode(QSGNode *old, UpdatePaintNodeData *) {
+    if (!has_frame) {
+        delete old;
+        return nullptr;
+    }
+    auto *node = static_cast<QSGSimpleTextureNode *>(old);
+    if (!node) {
+        node = new QSGSimpleTextureNode;
+        node->setOwnsTexture(true);
+        node->setFiltering(QSGTexture::Linear);
+    }
+    if (picture.isNull()) {
+        node->setTexture(QNativeInterface::QSGVulkanTexture::fromNative(
+            frame.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, window(), QSize(frame.width, frame.height),
+            QQuickWindow::TextureIsOpaque));
+        texture_serial = 0;
+    } else if (texture_serial != picture_serial) {
+        node->setTexture(window()->createTextureFromImage(picture, QQuickWindow::TextureIsOpaque));
+        texture_serial = picture_serial;
+    }
+    node->setRect(boundingRect());
+    return node;
+}
+
+void GuestView::keyPressEvent(QKeyEvent *event) {
+    if (event->isAutoRepeat()) return;
+    held_keys.insert(event->key());
+    host->key(host->user, event->key(), true);
+}
+
+void GuestView::keyReleaseEvent(QKeyEvent *event) {
+    if (event->isAutoRepeat() || !held_keys.remove(event->key())) return;
+    host->key(host->user, event->key(), false);
+}
+
+void GuestView::cancelPointer() {
+    aim_start.reset();
+    if (std::exchange(dragging, false)) host->pointer(host->user, uint32_t(screens_), 0, 0, 0, 0, false);
+}
+
+void GuestView::mouseUngrabEvent() {
+    cancelPointer();
+    QQuickItem::mouseUngrabEvent();
+}
+
+void GuestView::pointer(QMouseEvent *event, bool pressed) {
+    dragging = pressed;
+    host->pointer(host->user, uint32_t(screens_), float(event->position().x()), float(event->position().y()), float(width()),
+                  float(height()), pressed);
+}
+
+void GuestView::mousePressEvent(QMouseEvent *event) {
+    if (event->button() == Qt::RightButton) aim_start = event->position();
+    else pointer(event, true);
+}
+void GuestView::mouseMoveEvent(QMouseEvent *event) {
+    if (aim_start && (event->buttons() & Qt::RightButton)) {
+        QPointF delta = event->position() - *aim_start;
+        aim_start = event->position();
+        host->aim(host->user, float(delta.x()), float(delta.y()));
+    }
+    if (dragging) pointer(event, event->buttons() & Qt::LeftButton);
+}
+void GuestView::mouseReleaseEvent(QMouseEvent *event) {
+    if (event->button() == Qt::RightButton) aim_start.reset();
+    else if (dragging) pointer(event, false);
+}

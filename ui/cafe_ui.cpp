@@ -1,0 +1,421 @@
+#include "cafe_ui.h"
+#include "guestview.h"
+#include "logs.h"
+#include "nandstore.h"
+#include "preferences.h"
+#include "remote.h"
+#include "session.h"
+#include "titles.h"
+#include <QAnimationDriver>
+#include <QFont>
+#include <QFontDatabase>
+#include <QGuiApplication>
+#include <QKeyEvent>
+#include <QKeySequence>
+#include <QMouseEvent>
+#include <QPlatformSurfaceEvent>
+#include <QPointer>
+#include <QProcess>
+#include <QSettings>
+#include <QQuickGraphicsConfiguration>
+#include <QQuickGraphicsDevice>
+#include <QQuickStyle>
+#include <QQuickView>
+#include <QScreen>
+#include <QTimer>
+#include <QVulkanInstance>
+#include <atomic>
+#include <cstdio>
+#include <mutex>
+#include <vector>
+
+namespace {
+std::atomic<bool> quit_requested{false}, window_active{false};
+QPointer<QQuickView> main_view;
+std::mutex app_lock;
+QCoreApplication *running_app;
+remote::Client *title_client; // under app_lock
+
+// cafe_ui_quit may come from any thread while the application is being set up or torn down.
+struct AppScope {
+    explicit AppScope(QCoreApplication *app) {
+        std::lock_guard guard(app_lock);
+        running_app = app;
+    }
+    ~AppScope() {
+        std::lock_guard guard(app_lock);
+        running_app = nullptr;
+    }
+};
+
+// The basic render loop shares the guest's Vulkan queue but defaults to a 16 ms animation tick.
+class AnimationClock : public QAnimationDriver {
+    QTimer timer;
+    QMetaObject::Connection rateChanged;
+
+    void setRate(qreal hz) {
+        timer.setInterval(hz > 0 ? qMax(1, qRound(1000 / hz)) : 16);
+    }
+
+    void followScreen(QScreen *screen) {
+        disconnect(rateChanged);
+        setRate(screen ? screen->refreshRate() : 0);
+        if (screen) rateChanged = connect(screen, &QScreen::refreshRateChanged, this, &AnimationClock::setRate);
+    }
+
+public:
+    explicit AnimationClock(QWindow &window) {
+        timer.setTimerType(Qt::PreciseTimer);
+        followScreen(window.screen());
+        connect(&window, &QWindow::screenChanged, this, &AnimationClock::followScreen);
+        connect(this, &QAnimationDriver::started, &timer, [this] { timer.start(); });
+        connect(this, &QAnimationDriver::stopped, &timer, &QTimer::stop);
+        connect(&timer, &QTimer::timeout, this, &QAnimationDriver::advance);
+        install();
+    }
+    ~AnimationClock() override { uninstall(); }
+};
+
+// Quitting closes every window, which a user closing the GamePad's window must be told from. A window
+// losing its surface releases its swapchain, which waits for the shared queue: application filters
+// see the event before the render loop's own filter on the window does.
+struct QuitWatcher : QObject {
+    bool quitting = false;
+    remote::Link *link = nullptr;
+    bool eventFilter(QObject *object, QEvent *event) override {
+        if (event->type() == QEvent::Quit) quitting = true;
+        // While a title runs, the window's close button stops the title and keeps the window.
+        if (event->type() == QEvent::Close && object == main_view.data() && !quitting && link && link->running()) {
+            event->ignore();
+            link->stop();
+            return true;
+        }
+        if (event->type() == QEvent::PlatformSurface && object->isWindowType() &&
+            static_cast<QPlatformSurfaceEvent *>(event)->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed)
+            GuestView::holdQueue();
+        return false;
+    }
+};
+
+// Destroying the windows releases their swapchains and Qt's Vulkan objects, which wait for the shared
+// queue. Taken once the event loop has ended, and kept until the windows are gone.
+struct TeardownHold {
+    void take() { GuestView::holdQueue(); }
+    ~TeardownHold() { GuestView::releaseQueue(); }
+};
+
+// Development hooks: CAFE_UI_SIZE=WxH, CAFE_UI_KEYS=Esc@2000,Shift+Tab@2500,... presses each key at its time
+// in milliseconds, and CAFE_UI_SHOT=file.png saves the window after CAFE_UI_SHOT_MS (default 4000), then
+// exits. CAFE_UI_GAMEPAD_SHOT=file.png saves the GamePad's window then too, and
+// CAFE_UI_TAP=XxY@ms,... taps that window at the given pixels.
+void install_dev_hooks(QQuickView &view, QQuickView &gamepad) {
+    for (const QString &entry : qEnvironmentVariable("CAFE_UI_TAP").split(',', Qt::SkipEmptyParts)) {
+        const QStringList parts = entry.split('@'), position = parts[0].split('x');
+        const QPointF point(position.value(0).toDouble(), position.value(1).toDouble());
+        QTimer::singleShot(parts.value(1).toInt(), &gamepad, [&gamepad, point] {
+            QMouseEvent press(QEvent::MouseButtonPress, point, point, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(&gamepad, &press);
+            QTimer::singleShot(200, &gamepad, [&gamepad, point] {
+                QMouseEvent release(QEvent::MouseButtonRelease, point, point, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QCoreApplication::sendEvent(&gamepad, &release);
+            });
+        });
+    }
+    for (const QString &entry : qEnvironmentVariable("CAFE_UI_KEYS").split(',', Qt::SkipEmptyParts)) {
+        const QStringList parts = entry.split('@');
+        const QKeyCombination combination = QKeySequence::fromString(parts[0])[0];
+        QTimer::singleShot(parts.value(1).toInt(), &view, [&view, combination] {
+            QKeyEvent press(QEvent::KeyPress, combination.key(), combination.keyboardModifiers());
+            QCoreApplication::sendEvent(&view, &press);
+            // The guest samples input once per frame.
+            QTimer::singleShot(200, &view, [&view, combination] {
+                QKeyEvent release(QEvent::KeyRelease, combination.key(), combination.keyboardModifiers());
+                QCoreApplication::sendEvent(&view, &release);
+            });
+        });
+    }
+    if (const QString shot = qEnvironmentVariable("CAFE_UI_SHOT"); !shot.isEmpty()) {
+        QTimer::singleShot(qEnvironmentVariableIntValue("CAFE_UI_SHOT_MS") ?: 4000, &view, [&view, &gamepad, shot] {
+            // A grabbed frame never reaches afterFrameEnd.
+            view.grabWindow().save(shot);
+            GuestView::releaseQueue();
+            if (const QString path = qEnvironmentVariable("CAFE_UI_GAMEPAD_SHOT"); !path.isEmpty()) {
+                gamepad.grabWindow().save(path);
+                GuestView::releaseQueue();
+            }
+            QGuiApplication::quit();
+        });
+    }
+}
+} // namespace
+
+extern "C" const char *const *cafe_ui_instance_extensions(uint32_t *count) {
+    static const std::vector<QByteArray> names = [] {
+        std::vector<QByteArray> result;
+        for (const QByteArray &name : QQuickGraphicsConfiguration::preferredInstanceExtensions())
+            result.push_back(name);
+        for (const char *name : {"VK_KHR_surface", "VK_KHR_xcb_surface", "VK_KHR_xlib_surface", "VK_KHR_wayland_surface",
+                                 "VK_KHR_win32_surface"})
+            result.push_back(name);
+        return result;
+    }();
+    static const std::vector<const char *> pointers = [] {
+        std::vector<const char *> result;
+        for (const QByteArray &name : names) result.push_back(name.constData());
+        return result;
+    }();
+    *count = uint32_t(pointers.size());
+    return pointers.data();
+}
+
+// The process of a title the library started: no window, only a connection to the library's.
+int run_title(const CafeUiHost *host) {
+    int argc = 1;
+    char name[] = "cafe";
+    char *argv[] = {name, nullptr};
+    QCoreApplication app(argc, argv);
+    AppScope scope(&app);
+    const auto id = qEnvironmentVariable("CAFE_SESSION_TITLE").toULongLong(nullptr, 16);
+    bool found = false;
+    for (uint32_t i = 0; i < host->title_count; ++i)
+        if (host->titles[i].id == id && qEnvironmentVariable("CAFE_SESSION_BUNDLE") == QString::fromUtf8(host->titles[i].name))
+            found = true;
+    if (!found || !host->launch) return 1;
+    remote::input_target = CAFE_UI_INPUT_NONE;
+    remote::Client client(host);
+    {
+        std::lock_guard guard(app_lock);
+        title_client = &client;
+    }
+    // Without its window the title has no input and nobody to show.
+    QObject::connect(&client, &remote::Channel::closed, &app, [host] { host->stop(host->user); });
+    client.connectTo(qEnvironmentVariable("CAFE_UI_WINDOW"), id);
+    QTimer events;
+    events.setSingleShot(true);
+    QObject::connect(&events, &QTimer::timeout, &app, [&events, host] {
+        if (const int delay = host->poll_events(host->user)) events.start(delay);
+    });
+    events.start(0);
+    const int status = quit_requested ? 0 : app.exec();
+    std::lock_guard guard(app_lock);
+    title_client = nullptr;
+    return status;
+}
+
+extern "C" int cafe_ui_run(const CafeUiHost *host) {
+    if (qEnvironmentVariableIsSet("CAFE_UI_WINDOW")) return run_title(host);
+    qputenv("QSG_RENDER_LOOP", "basic");
+    int argc = 1;
+    char name[] = "cafe";
+    char *argv[] = {name, nullptr};
+    QGuiApplication app(argc, argv);
+    LogCapture logs;
+    AppScope scope(&app);
+    remote::Link link;
+    remote::Link::setCurrent(&link);
+    QuitWatcher watcher;
+    watcher.link = &link;
+    app.installEventFilter(&watcher);
+    bool fullscreen = false; // whether the window was last asked to fill the screen
+    QQuickStyle::setStyle("Basic");
+    // The menu's faces come with the library, so a machine without them looks the same.
+    for (const char *face : {"FiraSans", "IBMPlexSans"})
+        for (const char *weight : {"Regular", "Medium", "SemiBold"})
+            if (QFontDatabase::addApplicationFont(QString(":/fonts/%1-%2.ttf").arg(face, weight)) < 0)
+                std::fprintf(stderr, "cafe: cannot load %s %s\n", face, weight);
+    app.setFont(QFont(Preferences::fontFamily(Preferences::saved("theme").toInt())));
+    QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
+
+    QVulkanInstance instance;
+    instance.setVkInstance(host->instance);
+    if (!instance.create()) {
+        std::fprintf(stderr, "cafe: cannot use the Vulkan instance\n");
+        return 1;
+    }
+    // Titles run in processes of their own: what the window asks of the host goes to the one running.
+    const CafeUiHost window_host = remote::through(*host, link);
+    GuestView::setHost(&window_host);
+    Session::setHost(&window_host);
+    Preferences::setHost(&window_host);
+    NandStore::setHost(host);
+    TitleLibrary::setHost(host);
+    TitleLibrary::setTitles(host->titles, host->title_count);
+    NandStore::onTitlesBuilt = [] { TitleLibrary::reload(); };
+    NandStore::isListed = [](const QString &id) { return TitleLibrary::contains(id.toULongLong(nullptr, 16)); };
+
+    TeardownHold teardown;
+    QQuickView view;
+    AnimationClock clock(view);
+#ifdef CAFE_QML_DIR
+    view.engine()->addImportPath(QStringLiteral(CAFE_QML_DIR));
+#endif
+    view.setMinimumSize({760, 480});
+    // The GamePad's window shares the engine, and with it the preferences.
+    QQuickView gamepad_view(view.engine(), nullptr);
+    // Without vsync Qt presents in mailbox mode, or immediate where mailbox is missing. Vsync on Wayland
+    // can stall the GUI thread on swap during a screencast.
+    const int swap_interval = Preferences::saved("vsync").toBool() ? 1 : 0;
+    for (QQuickView *window : {&view, &gamepad_view}) {
+        auto format = window->requestedFormat();
+        format.setSwapInterval(swap_interval);
+        window->setFormat(format);
+        window->setVulkanInstance(&instance);
+        window->setGraphicsDevice(QQuickGraphicsDevice::fromDeviceObjects(host->gpu, host->device, host->queue_family, 0));
+        QQuickGraphicsConfiguration config;
+        config.setDeviceExtensions({"VK_KHR_swapchain"});
+        window->setGraphicsConfiguration(config);
+        window->setResizeMode(QQuickView::SizeRootObjectToView);
+    }
+    view.setTitle("Cafe");
+    gamepad_view.setTitle("Cafe GamePad");
+    gamepad_view.resize(854, 480);
+    const QStringList size = qEnvironmentVariable("CAFE_UI_SIZE", "1280x720").split('x');
+    view.resize(size.value(0).toInt(), size.value(1).toInt());
+    // Qt.quit() only emits this signal; a QQuickView does not quit by itself.
+    QObject::connect(view.engine(), &QQmlEngine::quit, &app, &QCoreApplication::quit);
+    view.engine()->addImageProvider("title", new TitleIcons);
+    view.setSource(QUrl("qrc:/qt/qml/Cafe/Ui/Main.qml"));
+    if (view.status() != QQuickView::Ready) {
+        for (const auto &error : view.errors()) std::fprintf(stderr, "cafe: %s\n", qPrintable(error.toString()));
+        return 1;
+    }
+    gamepad_view.setSource(QUrl("qrc:/qt/qml/Cafe/Ui/GamePad.qml"));
+    if (gamepad_view.status() != QQuickView::Ready) {
+        for (const auto &error : gamepad_view.errors()) std::fprintf(stderr, "cafe: %s\n", qPrintable(error.toString()));
+        return 1;
+    }
+    main_view = &view;
+    QObject::connect(&view, &QWindow::activeChanged, &view, [&view] { window_active = view.isActive(); });
+    // Follow the main view's first frame, since the hidden GamePad cannot render its own.
+    auto *guest = view.rootObject()->findChild<GuestView *>();
+    auto *preferences = view.engine()->singletonInstance<Preferences *>("Cafe.Ui", "Preferences");
+    const auto show_gamepad = [guest, preferences, &gamepad_view] {
+        gamepad_view.setVisible(guest->live() && preferences->integer("gamepad") == 2);
+    };
+    QObject::connect(guest, &GuestView::liveChanged, &gamepad_view, show_gamepad);
+    QObject::connect(preferences, &Preferences::changed, &gamepad_view, show_gamepad);
+    QObject::connect(&gamepad_view, &QQuickWindow::closing, preferences, [preferences, &watcher] {
+        if (!watcher.quitting) preferences->set("gamepad", 1);
+    });
+    // The window follows the fullscreen preference, and the preference follows the window manager.
+    const auto apply_fullscreen = [preferences, &view, &fullscreen] {
+        const bool wanted = preferences->values().value("fullscreen").toBool();
+        if (wanted == fullscreen) return;
+        fullscreen = wanted;
+        view.setVisibility(wanted ? QWindow::FullScreen : QWindow::Windowed);
+    };
+    QObject::connect(preferences, &Preferences::changed, &view, apply_fullscreen);
+    QObject::connect(&app, &QGuiApplication::applicationStateChanged, preferences,
+                     [preferences](Qt::ApplicationState state) { preferences->setAppActive(state == Qt::ApplicationActive); });
+    // Closing the main window ends the run even while the GamePad's window is open.
+    app.setQuitOnLastWindowClosed(false);
+    QObject::connect(&view, &QQuickWindow::closing, &app, &QCoreApplication::quit);
+    show_gamepad();
+    apply_fullscreen();
+    if (!view.isVisible()) view.show();
+    QObject::connect(&view, &QWindow::visibilityChanged, preferences, [preferences, &fullscreen](QWindow::Visibility visibility) {
+        // Hidden and minimized say nothing about it.
+        if (visibility == QWindow::Windowed || visibility == QWindow::Maximized || visibility == QWindow::FullScreen)
+            preferences->set("fullscreen", fullscreen = visibility == QWindow::FullScreen);
+    });
+    auto *session = view.rootObject()->findChild<Session *>();
+    QString failure;
+    QProcess runtime;
+    link.follow(&runtime);
+    runtime.setProcessChannelMode(QProcess::ForwardedOutputChannel);
+    const auto read_errors = [&] {
+        while (runtime.canReadLine() || (runtime.state() == QProcess::NotRunning && runtime.bytesAvailable())) {
+            const auto line = runtime.readLine();
+            std::fwrite(line.constData(), 1, line.size(), stderr);
+            if (line.startsWith("fatal [") || line.startsWith("crash ["))
+                failure = QString::fromUtf8(line.left(512)).trimmed();
+        }
+    };
+    runtime.setReadChannel(QProcess::StandardError);
+    QObject::connect(&runtime, &QProcess::readyReadStandardError, &view, read_errors);
+    const auto restore = [&](const QString &error) {
+        link.close();
+        GuestView::frameReady();
+        session->returned(error);
+    };
+    QObject::connect(&runtime, &QProcess::finished, &view, [&, read_errors, restore](int code, QProcess::ExitStatus how) {
+        read_errors();
+        if (failure.isEmpty() && (code || how == QProcess::CrashExit))
+            failure = how == QProcess::CrashExit ? QStringLiteral("The runtime crashed.")
+                                                 : QStringLiteral("The runtime exited with code %1.").arg(code);
+        restore(link.stopped() ? QString() : failure);
+    });
+    QObject::connect(&runtime, &QProcess::errorOccurred, &view, [&, restore](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) restore(runtime.errorString());
+    });
+    // The title takes up the settings the library holds, once it is listening.
+    QObject::connect(&link, &remote::Link::ready, preferences, [preferences, &link] {
+        preferences->resend();
+        GuestView::syncInput();
+        link.start();
+        GuestView::frameReady(); // the views ask the title for their pictures
+    });
+    QObject::connect(&link, &remote::Link::pictureArrived, &view, &GuestView::frameReady);
+    QObject::connect(session, &Session::launchRequested, &view, [&](const QString &id, const QString &) {
+        QSettings("cafe", "cafe").sync();
+        const QString socket = link.open();
+        if (socket.isEmpty()) return restore(QStringLiteral("Cannot listen for the runtime."));
+        failure.clear();
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.remove("CAFE_STDERR_FD");
+        env.insert("CAFE_SESSION_TITLE", id);
+        env.insert("CAFE_UI_WINDOW", socket);
+        for (uint32_t i = 0; i < host->title_count; ++i)
+            if (host->titles[i].id == id.toULongLong(nullptr, 16))
+                env.insert("CAFE_SESSION_BUNDLE", QString::fromUtf8(host->titles[i].name));
+        runtime.setProcessEnvironment(env);
+        runtime.start(QCoreApplication::applicationFilePath(), {});
+    });
+    install_dev_hooks(view, gamepad_view);
+    if (quit_requested) return 0;
+    QTimer events;
+    events.setSingleShot(true);
+    QObject::connect(&events, &QTimer::timeout, &app, [&events, host] {
+        if (const int delay = host->poll_events(host->user)) events.start(delay);
+    });
+    events.start(0);
+    const int status = app.exec();
+    QObject::disconnect(&runtime, nullptr, &view, nullptr);
+    link.stop();
+    if (link.running() && !runtime.waitForFinished(5000)) runtime.kill();
+    window_active = false;
+    teardown.take();
+    return status;
+}
+
+extern "C" void cafe_ui_environment(void (*set)(const char *name, const char *value)) {
+    Preferences::exportEnvironment(set);
+}
+
+extern "C" void cafe_ui_quit() {
+    quit_requested = true;
+    std::lock_guard guard(app_lock);
+    if (running_app) QMetaObject::invokeMethod(running_app, &QCoreApplication::quit, Qt::QueuedConnection);
+}
+
+extern "C" void cafe_ui_frame_ready() {
+    std::lock_guard guard(app_lock);
+    if (title_client) title_client->frameReady();
+    else GuestView::frameReady();
+}
+
+extern "C" int cafe_ui_input_target() {
+    if (const int target = remote::input_target; target >= 0) return target;
+    if (GuestView::hasInput()) return CAFE_UI_INPUT_GUEST;
+    return window_active ? CAFE_UI_INPUT_MENU : CAFE_UI_INPUT_NONE;
+}
+
+extern "C" void cafe_ui_key(int key, bool down, bool repeat) {
+    std::lock_guard guard(app_lock);
+    if (!running_app) return;
+    QMetaObject::invokeMethod(running_app, [key, down, repeat] {
+        if (!main_view) return;
+        QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, key, Qt::NoModifier, QString(), repeat);
+        QCoreApplication::sendEvent(main_view, &event);
+    }, Qt::QueuedConnection);
+}

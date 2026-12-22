@@ -1,0 +1,546 @@
+//! Wii U title directories (`code`, `content`) as they sit in a dump of the console's storage:
+//! finding the program, its libraries and title ID, and building the directory that stands in
+//! for `/vol`.
+
+use crate::rpx::Rpx;
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Only a directory created by this invocation may be cleaned up on failure.
+pub(crate) struct Staging {
+    pub path: PathBuf,
+    published: bool,
+}
+
+impl Staging {
+    pub fn new(to: &Path) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = to
+            .parent()
+            .ok_or_else(|| io::Error::other("missing directory name"))?;
+        fs::create_dir_all(parent)?;
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".rpxrecomp-{}-{n}.partial", std::process::id()));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        published: false,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn publish(mut self, to: &Path) -> io::Result<()> {
+        fs::rename(&self.path, to)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// System libraries recompiled with every title, from the OS title's `code` directory.
+const SYSTEM_LIBRARIES: [&str; 3] = ["erreula", "swkbd", "nsyskbd"];
+/// System libraries that are PowerPC code only, or whose IOSU requests go to devices emulated on the
+/// host (runtime/ios.h) or to recompiled IOSU processes (runtime/iosu.h). Each is recompiled with a
+/// title when one of its modules imports it or names it, as `<name>` or `<name>.rpl`.
+const ON_DEMAND_LIBRARIES: [&str; 19] = [
+    "proc_ui", "sysapp", "nn_sl", "nn_olv", "zlib125", "nsysuvd", "drmapp", "nn_idbe", "nn_act",
+    "nn_acp", "nn_spm", "nn_pdm", "nn_nim", "nn_boss", "nn_fp", "snd_user", "nn_vctl", "nn_uds",
+    "nn_aoc",
+];
+/// Libraries sharing coreinit's FS clients, IPC handles or asynchronous I/O with their callers.
+const REAL_COREINIT_LIBRARIES: [&str; 10] = [
+    "nn_save", "nn_temp", "nn_nfp", "nfc", "ntag", "nlibcurl", "nsysnet", "nsyshid", "nn_cmpt",
+    "snd_core",
+];
+const OS_TITLE: &str = "sys/title/00050010/1000400a/code";
+const SYSTEM_DATA: &str = "sys/title/0005001b";
+const SHARED_FONTS: &str = "sys/title/0005001b/10042400/content";
+
+pub struct Title {
+    pub name: String,
+    pub id: u64,
+    pub program: PathBuf,
+    /// The title's own libraries, from its `code` directory.
+    pub libraries: Vec<PathBuf>,
+    pub content: PathBuf,
+    /// The installed update's `content`, which replaces the same files of `content`.
+    pub update_content: Option<PathBuf>,
+}
+
+impl Title {
+    pub fn open(dir: &Path) -> Result<Title, String> {
+        let code = dir.join("code");
+        let mut files = list(&code).map_err(|e| format!("{}: {e}", code.display()))?;
+        let update = update_of(dir);
+        if let Some(update) = &update {
+            let changed = list(&update.join("code"))
+                .map_err(|e| format!("{}: {e}", update.join("code").display()))?;
+            overlay_files(&mut files, changed);
+        }
+        let with_extension = |extension: &str| -> Vec<PathBuf> {
+            files
+                .iter()
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+                })
+                .cloned()
+                .collect()
+        };
+        let programs = with_extension("rpx");
+        let program = match programs.as_slice() {
+            [program] => program.clone(),
+            _ => {
+                let cos = files
+                    .iter()
+                    .find(|path| file_name_is(path, "cos.xml"))
+                    .and_then(|path| fs::read_to_string(path).ok())
+                    .unwrap_or_default();
+                let name = xml_text(&cos, "argstr")
+                    .ok_or_else(|| format!("{}: expected one .rpx or a cos.xml", code.display()))?;
+                files
+                    .iter()
+                    .find(|path| file_name_is(path, name))
+                    .cloned()
+                    .unwrap_or_else(|| code.join(name))
+            }
+        };
+        let id = id_of(dir)?;
+        // The OS title's libraries are the system libraries, which the runtime implements.
+        let mut libraries = with_extension("rpl");
+        if libraries
+            .iter()
+            .any(|path| stem(path).eq_ignore_ascii_case("coreinit"))
+        {
+            libraries.clear();
+        }
+        Ok(Title {
+            name: stem(&program),
+            id,
+            program,
+            libraries,
+            content: dir.join("content"),
+            update_content: update.map(|update| update.join("content")),
+        })
+    }
+}
+
+/// The title ID from `code/app.xml`, or else from the directory's path.
+pub fn id_of(dir: &Path) -> Result<u64, String> {
+    let app = fs::read_to_string(dir.join("code/app.xml")).unwrap_or_default();
+    xml_text(&app, "title_id")
+        .and_then(|text| u64::from_str_radix(text, 16).ok())
+        .or_else(|| id_from_path(dir))
+        .ok_or_else(|| format!("{}: no app.xml and no title ID in the path", dir.display()))
+}
+
+/// The installed update of the game in `dir`, `0005000e/<low>` beside the game's `00050000/<low>`.
+fn update_of(dir: &Path) -> Option<PathBuf> {
+    let dir = fs::canonicalize(dir).ok()?;
+    let low = dir.file_name()?;
+    let titles = dir.parent()?;
+    if !titles.file_name()?.eq_ignore_ascii_case("00050000") {
+        return None;
+    }
+    let update = titles.parent()?.join("0005000e").join(low);
+    update.join("code").is_dir().then_some(update)
+}
+
+fn file_name_is(path: &Path, name: &str) -> bool {
+    path.file_name()
+        .is_some_and(|file| file.eq_ignore_ascii_case(name))
+}
+
+/// Replaces the files of `base` that `update` has under the same name and adds the others.
+fn overlay_files(base: &mut Vec<PathBuf>, update: Vec<PathBuf>) {
+    for path in update {
+        let name = path.file_name().unwrap_or_default();
+        base.retain(|old| {
+            old.file_name()
+                .is_none_or(|n| !n.eq_ignore_ascii_case(name))
+        });
+        base.push(path);
+    }
+    base.sort();
+}
+
+/// The storage root (the directory holding `sys/title`) a title directory sits in.
+pub fn storage_of(title: &Path) -> Option<PathBuf> {
+    let title = fs::canonicalize(title).ok()?;
+    let storage = title.ancestors().nth(4)?;
+    storage
+        .join("sys/title")
+        .is_dir()
+        .then(|| storage.to_path_buf())
+}
+
+/// The OS title's `code` directory: in the storage, or beside it on the system volume, `system` in
+/// the dumps and `slc` in a virtual NAND.
+pub fn system_libraries_of(storage: &Path) -> Option<PathBuf> {
+    let beside = |volume: &str| {
+        storage
+            .parent()
+            .map(|parent| parent.join(volume).join(&OS_TITLE[4..]))
+    };
+    [
+        Some(storage.join(OS_TITLE)),
+        beside("system"),
+        beside("slc"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|dir| dir.is_dir())
+}
+
+/// coreinit.rpl in the OS title's `code` directory `dir`.
+pub fn coreinit(dir: &Path) -> Result<PathBuf, String> {
+    let path = dir.join("coreinit.rpl");
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!("{}: not found", path.display()))
+    }
+}
+
+pub fn add_graphics(inputs: &mut Vec<PathBuf>, dir: &Path) -> Result<(), String> {
+    for name in ["gx2", "tcl"] {
+        if inputs.iter().any(|p| stem(p).eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        let path = dir.join(format!("{name}.rpl"));
+        if !path.is_file() {
+            return Err(format!("--gx2 real needs {}", path.display()));
+        }
+        inputs.push(path);
+    }
+    Ok(())
+}
+
+/// The system libraries in `dir` to recompile with the title, leaving out those it brings itself.
+pub fn system_libraries(
+    dir: &Path,
+    title: &Title,
+    all_of_coreinit: bool,
+    discovered: &mut HashMap<PathBuf, Rpx>,
+) -> Result<Vec<PathBuf>, String> {
+    let path = |name: &str| dir.join(format!("{name}.rpl"));
+    let wanted = |name: &str| {
+        path(name).is_file()
+            && !title
+                .libraries
+                .iter()
+                .any(|own| stem(own).eq_ignore_ascii_case(name))
+    };
+    let mut chosen: Vec<&str> = SYSTEM_LIBRARIES.into_iter().filter(|n| wanted(n)).collect();
+    let mut pending: Vec<PathBuf> = chosen.iter().map(|n| path(n)).collect();
+    pending.push(title.program.clone());
+    pending.extend(title.libraries.iter().cloned());
+    let real_coreinit: &[&str] = if all_of_coreinit {
+        &REAL_COREINIT_LIBRARIES
+    } else {
+        &[]
+    };
+    while let Some(module) = pending.pop() {
+        let mut rpx = Rpx::read(&module)?;
+        rpx.discover_imports()
+            .map_err(|e| format!("{}: {e}", module.display()))?;
+        for &name in ON_DEMAND_LIBRARIES.iter().chain(real_coreinit) {
+            if !chosen.contains(&name) && wanted(name) && uses(&rpx, name) {
+                chosen.push(name);
+                pending.push(path(name));
+            }
+        }
+        discovered.insert(module, rpx);
+    }
+    Ok(chosen.into_iter().map(path).collect())
+}
+
+/// Whether a module imports the library or names it for `OSDynLoad_Acquire`.
+fn uses(rpx: &Rpx, library: &str) -> bool {
+    if library == "snd_core" {
+        return rpx
+            .imports
+            .iter()
+            .any(|i| library_name_matches(&i.lib, library) && i.name.starts_with("DRCVS_"));
+    }
+    rpx.imports
+        .iter()
+        .any(|i| library_name_matches(&i.lib, library))
+        || rpx
+            .sections
+            .iter()
+            .filter(|section| !section.is_code() && section.kind != crate::rpx::SHT_RELA)
+            .any(|section| names(&section.data, library))
+}
+
+fn library_name_matches(import: &str, library: &str) -> bool {
+    import.eq_ignore_ascii_case(library)
+        || import.rsplit_once('.').is_some_and(|(name, ext)| {
+            ext.eq_ignore_ascii_case("rpl") && name.eq_ignore_ascii_case(library)
+        })
+}
+
+/// Whether `data` holds the library's name as a string, the way `OSDynLoad_Acquire` takes it:
+/// `<name>.rpl`, or the bare name as a whole string.
+fn names(data: &[u8], library: &str) -> bool {
+    let name = library.as_bytes();
+    data.windows(name.len()).enumerate().any(|(at, window)| {
+        let rest = &data[at + name.len()..];
+        window.eq_ignore_ascii_case(name)
+            && (rest
+                .get(..5)
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(b".rpl\0"))
+                || rest.first() == Some(&0) && (at == 0 || data[at - 1] == 0))
+    })
+}
+
+/// Copies the title's content and the system data it reads into `vol`, with the empty account
+/// directory where FPD creates the first account. An existing `vol` is kept as it is, since the
+/// program writes its saves there.
+pub fn make_vol(title: &Title, storage: Option<&Path>, vol: &Path) -> io::Result<bool> {
+    if vol.exists() {
+        return Ok(false);
+    }
+    let staging = Staging::new(vol)?;
+    if title.content.is_dir() {
+        copy_tree(&title.content, &staging.path.join("content"))?;
+    }
+    if let Some(update) = title.update_content.as_ref().filter(|path| path.is_dir()) {
+        overlay_tree(update, &staging.path.join("content"))?;
+    }
+    if let Some(storage) = storage {
+        let copies = [
+            (SYSTEM_DATA, "storage_mlc01/sys/title/0005001b"),
+            ("usr", "storage_mlc01/usr"),
+            (SHARED_FONTS, "shared_fonts"),
+        ];
+        for (from, to) in copies {
+            let from = storage.join(from);
+            if from.is_dir() {
+                copy_tree(&from, &staging.path.join(to))?;
+            }
+        }
+    }
+    fs::create_dir_all(staging.path.join("storage_mlc01/usr/save/system/act"))?;
+    match staging.publish(vol) {
+        Ok(()) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
+            ) && vol.is_dir() =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Copies a directory tree. On btrfs and XFS the file copies share their data with the originals.
+pub(crate) fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for path in list(from)? {
+        let target = to.join(path.file_name().unwrap_or_default());
+        if path.is_dir() {
+            copy_tree(&path, &target)?;
+        } else {
+            fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies `from` over `to`, replacing a file or merging a directory that has the same name in any
+/// letter case.
+fn overlay_tree(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    let existing = list(to)?;
+    for path in list(from)? {
+        let name = path.file_name().unwrap_or_default();
+        let target = existing
+            .iter()
+            .find(|old| file_name_is(old, &name.to_string_lossy()))
+            .cloned()
+            .unwrap_or_else(|| to.join(name));
+        if path.is_dir() {
+            if target.is_file() {
+                fs::remove_file(&target)?;
+            }
+            overlay_tree(&path, &target)?;
+        } else {
+            if target.is_dir() {
+                fs::remove_dir_all(&target)?;
+            } else if target.exists() {
+                fs::remove_file(&target)?;
+            }
+            fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn list(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths = fs::read_dir(dir)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    paths.sort();
+    Ok(paths)
+}
+
+fn stem(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The text of the first `<tag ...>text</tag>` element.
+fn xml_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let start = xml.find(&format!("<{tag}"))?;
+    let text = &xml[start..];
+    let text = &text[text.find('>')? + 1..];
+    Some(text[..text.find('<')?].trim())
+}
+
+/// The title ID from a path ending in `<high>/<low>`, as in `sys/title/00050010/10047100`.
+fn id_from_path(dir: &Path) -> Option<u64> {
+    let dir = fs::canonicalize(dir).ok()?;
+    let mut parts = dir
+        .iter()
+        .rev()
+        .map(|part| part.to_str().unwrap_or_default());
+    let (low, high) = (parts.next()?, parts.next()?);
+    let half = |text: &str| {
+        (text.len() == 8)
+            .then(|| u32::from_str_radix(text, 16).ok())
+            .flatten()
+    };
+    Some((half(high)? as u64) << 32 | half(low)? as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_imports_with_rpl_suffix() {
+        assert!(library_name_matches("nfc.rpl", "nfc"));
+        assert!(library_name_matches("NTAG.RPL", "ntag"));
+        assert!(!library_name_matches("nfc.extra.rpl", "nfc"));
+    }
+
+    #[test]
+    fn real_gx2_requires_both_libraries_and_reuses_explicit_inputs() {
+        let dir = std::env::temp_dir().join(format!("rpxrecomp-gx2-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut inputs = vec![PathBuf::from("title.rpx"), PathBuf::from("local/GX2.rpl")];
+        assert!(add_graphics(&mut inputs, &dir).unwrap_err().contains("tcl.rpl"));
+        fs::write(dir.join("tcl.rpl"), []).unwrap();
+        add_graphics(&mut inputs, &dir).unwrap();
+        add_graphics(&mut inputs, &dir).unwrap();
+        assert_eq!(inputs.len(), 3);
+        assert_eq!(inputs[2], dir.join("tcl.rpl"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn finds_library_names_with_and_without_the_extension() {
+        assert!(names(b"\0NN_ACT.rpl\0", "nn_act"));
+        assert!(names(b"nn_act\0", "nn_act"));
+        assert!(names(b"x\0nn_act\0", "nn_act"));
+        assert!(!names(b"\0nn_act2\0", "nn_act"));
+        assert!(!names(b"\0my_nn_act\0", "nn_act"));
+        assert!(!names(b"\0nn_act", "nn_act"));
+    }
+
+    #[test]
+    fn reads_element_text() {
+        let xml = r#"<app><title_id type="hexBinary" length="8">0005001010047100</title_id></app>"#;
+        assert_eq!(xml_text(xml, "title_id"), Some("0005001010047100"));
+        assert_eq!(xml_text(xml, "argstr"), None);
+    }
+
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn an_installed_update_replaces_code_and_overlays_content() {
+        let scratch = std::env::temp_dir().join(format!("rpxrecomp-update-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let game = scratch.join("usr/title/00050000/10176900");
+        let update = scratch.join("usr/title/0005000e/10176900");
+        write(&game.join("code/game.rpx"), "old");
+        write(&game.join("code/Lib.rpl"), "old");
+        write(&game.join("content/a.bin"), "old");
+        write(&game.join("content/Dir/b.bin"), "old");
+        write(&game.join("content/keep.bin"), "old");
+        write(&update.join("code/GAME.RPX"), "new");
+        write(&update.join("content/A.BIN"), "new");
+        write(&update.join("content/dir/b.bin"), "new");
+        write(&update.join("content/dir/c.bin"), "new");
+
+        let title = Title::open(&game).unwrap();
+        assert_eq!(fs::read_to_string(&title.program).unwrap(), "new");
+        assert_eq!(title.libraries.len(), 1);
+        assert_eq!(title.id, 0x0005000010176900);
+
+        let vol = scratch.join("vol");
+        make_vol(&title, None, &vol).unwrap();
+        let read = |name: &str| fs::read_to_string(vol.join("content").join(name)).unwrap();
+        assert_eq!(read("a.bin"), "new");
+        assert_eq!(read("Dir/b.bin"), "new");
+        assert_eq!(read("Dir/c.bin"), "new");
+        assert_eq!(read("keep.bin"), "old");
+        assert_eq!(list(&vol.join("content")).unwrap().len(), 3);
+        fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[test]
+    fn vol_has_the_account_directory() {
+        let scratch = std::env::temp_dir().join(format!("rpxrecomp-title-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        let title = Title {
+            name: "app".into(),
+            id: 0x0005001010047100,
+            program: scratch.join("code/app.rpx"),
+            libraries: Vec::new(),
+            content: scratch.join("content"),
+            update_content: None,
+        };
+        let vol = scratch.join("vol");
+        fs::create_dir_all(scratch.join("vol.partial")).unwrap();
+        fs::write(scratch.join("vol.partial/sentinel"), "keep").unwrap();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| make_vol(&title, None, &vol).unwrap());
+            let second = make_vol(&title, None, &vol).unwrap();
+            assert_ne!(first.join().unwrap(), second);
+        });
+        assert_eq!(
+            fs::read_to_string(scratch.join("vol.partial/sentinel")).unwrap(),
+            "keep"
+        );
+        let act = vol.join("storage_mlc01/usr/save/system/act");
+        let entries = fs::read_dir(&act).map(|entries| entries.count());
+        fs::remove_dir_all(&scratch).unwrap();
+        assert_eq!(entries.unwrap(), 0);
+    }
+}

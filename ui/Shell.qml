@@ -1,0 +1,291 @@
+import QtQuick
+import Cafe.Ui
+
+// The manager: a top bar with the sections, and the current section below it.
+Item {
+    id: shell
+    readonly property bool narrow: width < 900
+    readonly property int gutter: narrow ? Theme.s5 : Theme.s6
+    // The panel becomes visible on the first frame of its fade-in.
+    onVisibleChanged: if (visible && running) resumeButton.forceActiveFocus(Qt.TabFocusReason)
+    onActiveFocusChanged: if (activeFocus && !running) Qt.callLater(focusIfEmpty)
+    function focusIfEmpty() {
+        if (activeFocus && visible) focusTab()
+    }
+
+    property alias page: nav.current
+    property string modFilterTitleId: ""
+    property bool running: false
+    property bool starting: false
+    property string runningTitle
+    property string runningId
+    signal launch(string titleId, string name)
+    signal resume
+    signal stop
+
+    QtObject {
+        id: nav
+        property int current: 0
+    }
+
+    // Controller and keyboard navigation: up and down walk the page's controls, B steps back to the
+    // tabs and then closes the menu, and L and R change tabs.
+    function inPage(item) {
+        for (let parent = item; parent; parent = parent.parent)
+            if (parent === pages) return true
+        return false
+    }
+    function focusTab() { tabItems.itemAt(nav.current).forceActiveFocus(Qt.BacktabFocusReason) }
+    function step(forward) {
+        const current = Window.window.activeFocusItem
+        const entering = !(current && inPage(current))
+        // A page that is one control, like the log, takes the focus itself.
+        if (entering && forward && pages.item?.activeFocusOnTab) {
+            pages.item.forceActiveFocus(Qt.TabFocusReason)
+            return
+        }
+        const from = entering ? pages.item : current
+        const next = from?.nextItemInFocusChain(forward)
+        if (next && inPage(next)) next.forceActiveFocus(forward ? Qt.TabFocusReason : Qt.BacktabFocusReason)
+        else if (!forward) focusTab()
+    }
+    function switchTab(by) {
+        nav.current = Math.max(0, Math.min(tabItems.count - 1, nav.current + by))
+        focusTab()
+    }
+    Keys.onPressed: event => {
+        event.accepted = true
+        if (event.key === Qt.Key_Down) step(true)
+        else if (event.key === Qt.Key_Up) step(false)
+        else if (event.key === Qt.Key_PageUp) switchTab(-1)
+        else if (event.key === Qt.Key_PageDown) switchTab(1)
+        else if (event.key === Qt.Key_Back) {
+            const current = Window.window.activeFocusItem
+            if (current && inPage(current)) focusTab()
+            else if (running) resume()
+        } else event.accepted = false
+    }
+
+    Item {
+        id: bar
+        width: parent.width
+        height: shell.height < 600 ? 60 : 68
+
+        Text {
+            id: brand
+            x: shell.gutter
+            anchors.verticalCenter: parent.verticalCenter
+            text: "Cafe"
+            color: Theme.ink
+            font.pixelSize: Theme.tTitle
+            font.weight: Font.DemiBold
+        }
+
+        Rectangle {
+            id: brandDivider
+            x: brand.x + brand.width + (shell.narrow ? Theme.s3 : Theme.s4)
+            anchors.verticalCenter: parent.verticalCenter
+            width: 1
+            height: 20
+            color: Theme.hairlineStrong
+        }
+
+        Row {
+            id: tabs
+            readonly property int tabPad: shell.narrow ? Theme.s3 : Theme.s4
+            x: brandDivider.x + brandDivider.width + (shell.narrow ? Theme.s2 : Theme.s3)
+            height: parent.height
+            Repeater {
+                id: tabItems
+                model: ["Library", "Mods", "NAND", "Settings", "Logs"]
+                delegate: Item {
+                    id: tab
+                    required property string modelData
+                    required property int index
+                    readonly property bool selected: nav.current === index
+                    width: label.implicitWidth + 2 * tabs.tabPad
+                    height: tabs.height
+                    // Selection changes before focus moves to the new tab.
+                    activeFocusOnTab: selected || activeFocus
+                    Keys.onReturnPressed: shell.step(true)
+                    Keys.onEnterPressed: shell.step(true)
+                    Keys.onSpacePressed: shell.step(true)
+                    Keys.onDownPressed: shell.step(true)
+                    Keys.onLeftPressed: shell.switchTab(-1)
+                    Keys.onRightPressed: {
+                        if (index + 1 < tabItems.count) shell.switchTab(1)
+                        else (shell.running ? resumeButton : quitButton).forceActiveFocus(Qt.TabFocusReason)
+                    }
+                    Accessible.role: Accessible.PageTab
+                    Accessible.name: modelData
+                    Accessible.selected: selected
+                    Accessible.onPressAction: nav.current = index
+
+                    Text {
+                        id: label
+                        anchors.centerIn: parent
+                        text: tab.modelData
+                        color: tab.selected || hover.hovered ? Theme.ink : Theme.muted
+                        font.pixelSize: Theme.tLabel
+                        font.weight: tab.selected ? Font.DemiBold : Font.Medium
+                    }
+                    Rectangle {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.verticalCenterOffset: -1
+                        width: parent.width - Theme.s2
+                        height: 34
+                        radius: Theme.rControl
+                        color: hover.hovered ? Theme.hovered : "transparent"
+                        z: -1
+                        FocusRing { visible: tab.activeFocus }
+                    }
+                    HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
+                    TapHandler { onTapped: { nav.current = tab.index; tab.forceActiveFocus() } }
+                }
+            }
+        }
+
+        Rectangle {
+            readonly property Item target: tabItems.count > nav.current ? tabItems.itemAt(nav.current) : null
+            y: bar.height - 2
+            height: 2
+            radius: 1
+            color: Theme.accent
+            // Keep the underline quiet while the concentric FocusRing marks the same tab.
+            opacity: target && target.activeFocus ? 0.35 : 1
+            x: target ? tabs.x + target.x + tabs.tabPad : 0
+            width: target ? target.width - 2 * tabs.tabPad : 0
+            Behavior on x { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+            Behavior on width { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+            Behavior on opacity { NumberAnimation { duration: 140 } }
+        }
+
+        Row {
+            anchors.right: actions.left
+            anchors.rightMargin: Theme.s4
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Theme.s2
+            visible: statusText.width >= Math.min(64, statusText.implicitWidth)
+            Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: 8
+                height: 8
+                radius: 4
+                Accessible.ignored: true
+                color: shell.running || NandStore.exists ? Theme.good : Theme.danger
+            }
+            Text {
+                id: statusText
+                width: Math.max(0, Math.min(implicitWidth, actions.x - tabs.x - tabs.width - 3 * Theme.s4))
+                elide: Text.ElideRight
+                text: shell.running ? shell.runningTitle || "Running" : NandStore.exists ? "NAND ready" : "No NAND"
+                color: Theme.muted
+                font.pixelSize: Theme.tBody
+            }
+        }
+        Row {
+            id: actions
+            anchors.right: parent.right
+            anchors.rightMargin: shell.gutter
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Theme.s2
+
+            CafeButton {
+                id: resumeButton
+                Keys.onLeftPressed: shell.focusTab()
+                KeyNavigation.right: stopButton
+                visible: shell.running
+                text: "Resume"
+                primary: true
+                onClicked: shell.resume()
+            }
+            CafeButton {
+                id: stopButton
+                visible: shell.running
+                KeyNavigation.right: quitButton
+                text: "Stop"
+                danger: true
+                quiet: true
+                onClicked: shell.stop()
+            }
+            CafeButton {
+                id: quitButton
+                Keys.onLeftPressed: {
+                    if (shell.running) stopButton.forceActiveFocus(Qt.BacktabFocusReason)
+                    else shell.focusTab()
+                }
+                text: "Quit"
+                quiet: true
+                subtle: true
+                onClicked: Qt.quit()
+            }
+        }
+
+        Rectangle {
+            anchors.bottom: parent.bottom
+            width: parent.width
+            height: 1
+            color: Theme.hairline
+        }
+    }
+
+    Loader {
+        id: pages
+        y: bar.height
+        width: parent.width
+        height: parent.height - bar.height
+        sourceComponent: [library, modsPage, nandPage, settingsPage, logsPage][nav.current]
+        onLoaded: { item.opacity = 0; fade.restart() }
+        NumberAnimation { id: fade; target: pages.item; property: "opacity"; to: 1; duration: 140 }
+    }
+    Connections {
+        target: NandStore
+        function onFinished() {
+            if (NandStore.succeeded && (NandStore.lastJob === "rebuild" || NandStore.lastJob === "import")
+                    && NandStore.rebuildingId.length > 0)
+                ModStore.clearRebuildNeeded(NandStore.rebuildingId)
+        }
+    }
+    DropArea {
+        anchors.fill: parent
+        enabled: !shell.running && !shell.starting && !NandStore.busy
+        onDropped: drop => {
+            if (!drop.hasUrls) return
+            const url = drop.urls[0].toString()
+            const mod = ModStore.isModFolder(url)
+            nav.current = mod ? 1 : 2
+            shell.focusTab()
+            if (mod) ModStore.importMod(url, shell.modFilterTitleId)
+            else NandStore.importTitle(url)
+        }
+    }
+    Component {
+        id: library
+        Library {
+            running: shell.running
+            runningId: shell.runningId
+            runningTitle: shell.runningTitle
+            starting: shell.starting
+            onLaunch: (id, name) => shell.launch(id, name)
+            onResume: shell.resume()
+            onOpenNand: { nav.current = 2; shell.focusTab() }
+            onOpenMods: id => {
+                shell.modFilterTitleId = id
+                nav.current = 1
+                shell.focusTab()
+            }
+        }
+    }
+    Component {
+        id: modsPage
+        Mods {
+            running: shell.running || shell.starting
+            filterTitleId: shell.modFilterTitleId
+            onFilterTitleIdChanged: shell.modFilterTitleId = filterTitleId
+        }
+    }
+    Component { id: nandPage; Nand { running: shell.running || shell.starting } }
+    Component { id: settingsPage; Settings { running: shell.running || shell.starting } }
+    Component { id: logsPage; Logs {} }
+}

@@ -1,0 +1,118 @@
+// Qt owns the window and main event loop. The runtime supplies the Vulkan device and guest frame.
+#pragma once
+#include <vulkan/vulkan.h>
+#include <cstdint>
+#include "performance.h"
+
+extern "C" {
+
+enum CafeUiScreens { CAFE_UI_SCREEN_TV = 1, CAFE_UI_SCREEN_GAMEPAD = 2 };
+
+struct CafeUiFrame {
+    VkImage image;
+    uint32_t width, height; // in SHADER_READ_ONLY_OPTIMAL layout, owned by the host
+};
+
+struct CafeUiTitle {
+    uint64_t id;
+    const char *meta; // directory holding meta.xml and iconTex.tga, or empty
+    const char *name; // standalone RPX name, or empty
+};
+
+struct CafeUiHost {
+    void (*performance)(bool show, CafeUiPerformance *out);
+    void *user;
+    VkInstance instance;
+    VkPhysicalDevice gpu;
+    VkDevice device;
+    uint32_t queue_family;
+    // The title whose frames the window shows, 0 before the first. Any thread.
+    uint64_t (*title_id)(void *user);
+    // The titles to offer while none runs. With none, the window shows only the running guest.
+    const CafeUiTitle *titles;
+    uint32_t title_count;
+    // Loads the titles built since the library opened and returns the whole list, which stays valid until
+    // the next call. Null when booting directly.
+    void (*rescan)(void *user, const CafeUiTitle **titles, uint32_t *count);
+    // Starts the system on a title. Null when booting directly.
+    void (*launch)(void *user, uint64_t id);
+    // Applies a preference. Keys:
+    //   "volume", "volume.tv", "volume.gamepad": 0 to 1, the whole output and each device's mix.
+    //   "audio.latency": 0 low, 1 normal, 2 high, how much audio waits in the output queue. RECOMP_AUDIO_LATENCY
+    //     overrides it.
+    //   "audio.resampler": 0 linear, 1 cubic, how voices are resampled. RECOMP_AUDIO_RESAMPLER overrides it.
+    //   "audio.routing": 0 the TV and the GamePad together, 1 the TV alone, 2 the GamePad alone.
+    //     RECOMP_AUDIO_DEVICE overrides it.
+    //   "paused": 1 pauses the guest threads, clock and audio, 0 resumes them.
+    //   "gamepad": 0 hidden, 1 in the window with the TV and 2 in a window of its own (a view of the
+    //     GamePad alone shows it whatever this says).
+    //   "arrangement": 0 automatic, 1 side by side, 2 stacked (only for the GamePad in the window).
+    //   "swapScreens": 1 puts the GamePad first, left or top. "gamepadSize": 0.1 to 1 against the TV.
+    //   "scaling": the filter that scales the pictures to the window: 0 nearest, 1 bilinear, 2 sharp
+    //     bilinear, 3 bicubic, 4 AMD FSR 1 (bilinear when shrinking). RECOMP_OUTPUT_FILTER overrides it.
+    //   "antialiasing": 0 off, 1 FXAA. "sharpening": 0 off, up to 1, AMD CAS after scaling.
+    //   "brightness" and "contrast" 0.5 to 1.5, "saturation" 0 to 2: 1 leaves each picture as it is.
+    //     RECOMP_OUTPUT_AA, RECOMP_OUTPUT_SHARPEN and RECOMP_OUTPUT_COLOR override them.
+    //   "graphics.rendererMode": 0 Accurate (the default), 1 Performance, which turns on faster paths that may
+    //     differ from the console. RECOMP_LATTE_RENDERER_MODE overrides it.
+    //   "graphics.scale": 0.5 to 4, the internal resolution against the console's.
+    //   "graphics.anisotropy": 1 (off), 2, 4, 8 or 16, the anisotropic filtering of mipmapped textures.
+    //   "graphics.wireframe": 1 draws triangles as lines. "graphics.maskDraws": 1 draws the frame's draws from
+    //     "graphics.maskFirst" to "graphics.maskLast" (0 up, inclusive) without color. RECOMP_LATTE_WIREFRAME and
+    //     RECOMP_LATTE_MASK_DRAWS override them.
+    //   "graphics.fastCubeMaps": 1 copies cube maps drawn face by face on the GPU even after faces were
+    //     written back to memory (a hack that may break games). RECOMP_LATTE_FAST_CUBE_MAPS overrides it.
+    //   "pad.deadzone" 0 to 0.5 of a stick's travel, "pad.trigger" 0 to 1 of a trigger's pull, "pad.faces"
+    //     0 by letter and 1 by position, "pad.swapSticks", "pad.invertLeftY", "pad.invertRightY": 0 or 1.
+    //   "pad.motion": 0 automatic, 1 mouse, 2 right stick, 3 off.
+    //   "stylus": 1 lets the mouse touch the GamePad's screen.
+    //   "bind.<button>": the Qt::Key that presses a button (a, b, x, y, up, down, left, right, l, r, zl, zr,
+    //     plus, minus, home); 0 unbinds it.
+    void (*setting)(void *user, const char *key, double value);
+    // Ends the runtime process for the running title.
+    void (*stop)(void *user);
+    // Starts the host over with the arguments it began with, to take up settings read at start.
+    void (*restart)(void *user);
+    // The library holds the queue while Qt uses it: resizing or releasing a swapchain, submitting and
+    // presenting a frame, and closing its windows. The host's submissions on the graphics queue wait
+    // meanwhile.
+    void (*lock_queue)(void *user);
+    void (*unlock_queue)(void *user);
+    // Main thread, before the library draws a frame. Composes the shown scan buffers into an image
+    // of this size. False while no guest frame exists. screens says what the view shows: the TV and
+    // the GamePad together (CAFE_UI_SCREEN_TV | CAFE_UI_SCREEN_GAMEPAD, which leaves the GamePad out
+    // while it is hidden or in a window of its own) or the GamePad alone.
+    bool (*frame)(void *user, uint32_t screens, uint32_t width, uint32_t height, CafeUiFrame *out);
+    // Main thread. Like frame, but reads the picture back as width * height RGBA8 pixels, which stay valid
+    // until the next call. For a window in another process.
+    bool (*capture)(void *user, uint32_t screens, uint32_t width, uint32_t height, const uint8_t **pixels);
+    // Qt::Key values and window coordinates relative to the guest picture. Only while the guest
+    // has the window.
+    void (*key)(void *user, int qt_key, bool down);
+    void (*aim)(void *user, float dx, float dy);
+    // The same screens as the last frame of this view.
+    void (*pointer)(void *user, uint32_t screens, float x, float y, float width, float height, bool pressed);
+    // Pump SDL on the main thread. Returns milliseconds until the next poll, or zero on quit.
+    int (*poll_events)(void *user);
+};
+
+// Before anything else: calls set for each environment variable the user's saved engine settings stand
+// for. The host keeps the variables already in its environment.
+void cafe_ui_environment(void (*set)(const char *name, const char *value));
+// Instance extensions the library needs on the host's VkInstance.
+const char *const *cafe_ui_instance_extensions(uint32_t *count);
+// Opens the window and runs until it closes or cafe_ui_quit is called. Main thread.
+int cafe_ui_run(const CafeUiHost *host);
+// Any thread. Makes cafe_ui_run return.
+void cafe_ui_quit();
+// Any thread. A guest frame is ready to show.
+void cafe_ui_frame_ready();
+
+// Where controller input goes, as cafe_ui_input_target reports it.
+enum CafeUiInput { CAFE_UI_INPUT_NONE, CAFE_UI_INPUT_MENU, CAFE_UI_INPUT_GUEST };
+// Any thread. The guest when it has the keyboard focus, else the menu while the window is active,
+// else nobody. The host sends the controller's buttons to the guest itself.
+int cafe_ui_input_target();
+// Any thread. A controller key for the menu as a Qt::Key value, delivered like a keyboard key.
+void cafe_ui_key(int qt_key, bool down, bool repeat);
+}

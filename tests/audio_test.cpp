@@ -1,0 +1,653 @@
+// Exercise the AX aux callback interface with synthetic guest memory and an effect callback.
+#include "runtime.h"
+#include "kernel.h"
+#include <cassert>
+#include <functional>
+
+inline HleFunction::HleFunction(const char *, ppc_func_t *) {}
+inline kernel::HostDriverRegistration::HostDriverRegistration(const HostDriver &) {}
+#include "../runtime/audio.cpp"
+
+__thread uint8_t *ppc_mem;
+__thread Process *tls_process;
+void ppc_no_process(const char *) { abort(); }
+size_t process_local_register(void *(*)(), void (*)(void *)) { return 0; }
+Process::Process(bool) {}
+Process::~Process() {}
+
+// Samples per frame the aux callback is to receive.
+int g_aux_samples = kFrameSamples;
+
+// Voice stealing: guest addresses of the interrupt functions and the drop callbacks, and what
+// the callbacks saw.
+constexpr uint32_t kDisableInterrupts = 0x3000, kRestoreInterrupts = 0x3004;
+constexpr uint32_t kDropCallback = 0x3100, kDropCallbackEx = 0x3104;
+int g_interrupt_depth = 0;
+struct DropCall {
+    uint32_t function, voice, context, reason;
+    int interrupt_depth;
+    // The voice's owner when the callback ran.
+    uint32_t owner_context, owner_priority;
+};
+std::vector<DropCall> g_drops;
+bool g_free_in_drop = false;
+// Runs inside the drop callbacks, where the runtime lock is released.
+std::function<void(PPCContext *)> g_drop_hook;
+
+namespace kernel {
+bool runs_coreinit() { return false; }
+} // namespace kernel
+void sched_enter() {}
+void sched_leave() {}
+bool guest_is_paused() { return false; }
+uint64_t guest_pause_generation() { return 0; }
+void guest_on_pause(void (*)(bool), bool) {}
+uint32_t hle_address(const char *name) {
+    return strcmp(name, "OSDisableInterrupts") == 0 ? kDisableInterrupts : kRestoreInterrupts;
+}
+void log_line(const char *, ...) {}
+
+uint32_t drop_call(PPCContext *c, uint32_t address, uint32_t voice_addr, uint32_t context, uint32_t reason) {
+    if (address == kDisableInterrupts) return g_interrupt_depth++ == 0;
+    if (address == kRestoreInterrupts) {
+        if (voice_addr) g_interrupt_depth = 0;
+        return 0;
+    }
+    Voice *voice = voice_at(voice_addr);
+    assert(voice);
+    g_drops.push_back({address, voice_addr, context, reason, g_interrupt_depth, voice->context, voice->priority});
+    if (g_drop_hook) g_drop_hook(c);
+    if (g_free_in_drop) {
+        c->r[3] = voice_addr;
+        impl_AXFreeVoice(c);
+    }
+    return 0;
+}
+
+uint32_t guest_call(PPCContext *c, uint32_t address, uint32_t pointers, uint32_t context,
+                    uint32_t info, uint32_t) {
+    if (address == 0x1200) {
+        assert(ld16(pointers + 4) == 6 && ld16(pointers + 6) == 96);
+        st32(ld32(ld32(pointers)), 300);
+        return 0;
+    }
+    if (address == 0x1300) {
+        assert(ld16(pointers + 4) == 14 && ld16(pointers + 6) == 144);
+        uint32_t channels = ld32(pointers);
+        assert(ld32(ld32(channels) + 4) > 0);
+        assert(ld32(ld32(channels + 13 * 4)) == 0);
+        st32(ld32(channels + 6 * 4), 2000);
+        return 0;
+    }
+    if (address != 0x1000) return drop_call(c, address, pointers, context, info);
+    assert(context == 0x2000);
+    assert(ld32(info) == 6);
+    assert(ld32(info + 4) == (uint32_t)g_aux_samples);
+    for (int channel = 0; channel < 6; channel++) {
+        uint32_t buffer = ld32(pointers + 4 * channel);
+        assert(buffer == 128u + 576u * channel);
+        for (int sample = 0; sample < g_aux_samples; sample++) {
+            uint32_t sample_address = buffer + 4 * sample;
+            assert((int32_t)ld32(sample_address) == -100 - 10 * channel - sample);
+            st32(sample_address, 200 + 20 * channel + sample);
+        }
+        if (g_aux_samples < kOutputSamples) assert(ld32(buffer + 4 * g_aux_samples) == 0x12345678);
+    }
+    // Leave the last two entries cleared for the next callback.
+    st32(pointers + 4 * 4, 0);
+    st32(pointers + 4 * 5, 0);
+    return 0;
+}
+
+// Calls a host function with a context holding the arguments.
+uint32_t call(void (*function)(PPCContext *), std::initializer_list<uint32_t> args, double f1 = 0.0) {
+    PPCContext c{};
+    int reg = 3;
+    for (uint32_t arg : args) c.r[reg++] = arg;
+    c.f[1] = f1;
+    function(&c);
+    return c.r[3];
+}
+
+// The 48 kHz renderer (AXInitWithParams with renderer 1): a voice at ratio 1 consumes 144 source
+// samples a frame, the aux callbacks get 144 samples, and the main bus is the output unchanged.
+void test_48k_renderer(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    assert(call(impl_AXGetInputSamplesPerSec, {}) == 32000);
+    assert(call(impl_AXGetRendererFreq, {}) == 0);
+    assert(call(impl_AXGetInputSamplesPerFrame, {}) == 96);
+    ax.frame_samples = kOutputSamples;
+    assert(call(impl_AXGetInputSamplesPerSec, {}) == 48000);
+    assert(call(impl_AXGetRendererFreq, {}) == 1);
+    assert(call(impl_AXGetInputSamplesPerFrame, {}) == 144);
+
+    constexpr uint32_t kData = 3600, kSourceSamples = 200;
+    for (uint32_t n = 0; n < kSourceSamples; n++) st16(kData + 2 * n, (uint16_t)(n * 10));
+    Voice &voice = ax.voices[0];
+    voice.addr = 4000;
+    voice.acquired = voice.running = true;
+    voice.data = kData;
+    voice.end_offset = kSourceSamples - 1;
+    voice.mix[kTv][0][0] = Ramp{1.0f, 0.0f};
+    Bus buses[kDevices][kBuses] = {};
+    mix_voices(ax, buses, kOutputSamples);
+    assert(voice.current == kOutputSamples);
+    // The output trails the source by the one sample it interpolates from.
+    for (int n = 1; n < kOutputSamples; n++) assert(buses[kTv][0][0][n] == (n - 1) * 10.0f);
+
+    ax.callback_data = 16;
+    ax.bus_pointers[kTv] = 32;
+    assert(call(impl_AXRegisterAuxCallback, {kTv, 0, 1, 0x1000, 0x2000}) == 0);
+    assert(call(impl_AXSetAuxReturnVolume, {kTv, 0, 1, 0}) == 0);
+    assert(call(impl_AXGetAuxCallback, {kTv, 0, 1, 64, 68}) == 0);
+    assert(ld32(64) == 0x1000 && ld32(68) == 0x2000);
+    assert(call(impl_AXGetAuxCallback, {kTv, 0, 3, 64, 68}) == uint32_t(-5));
+    assert(call(impl_AXGetAuxCallback, {kTv, 1, 0, 64, 68}) == uint32_t(-2));
+    assert(call(impl_AXGetAuxCallback, {3, 0, 0, 64, 68}) == uint32_t(-1));
+    assert(call(impl_AXRegisterAuxCallback, {1, 1, 2, 0x3000, 0x4000}) == 0);
+    assert(call(impl_AXGetAuxCallback, {1, 0, 2, 64, 68}) == 0 && !ld32(64) && !ld32(68));
+    assert(call(impl_AXGetAuxCallback, {1, 1, 2, 64, 68}) == 0 && ld32(64) == 0x3000 && ld32(68) == 0x4000);
+    for (int channel = 0; channel < 6; channel++) {
+        ax.bus_samples[kTv][channel] = 128 + 576 * channel;
+        st32(ax.bus_pointers[kTv] + 4 * channel, ax.bus_samples[kTv][channel]);
+        for (int sample = 0; sample < kOutputSamples; sample++) buses[kTv][2][channel][sample] = -100 - 10 * channel - sample;
+    }
+    OutputBus output[kDevices] = {};
+    g_aux_samples = kOutputSamples;
+    PPCContext c{};
+    run_effects(ax, &c, buses, output, nullptr, kOutputSamples);
+    g_aux_samples = kFrameSamples;
+    for (int n = 0; n < kOutputSamples; n++) assert(output[kTv][0][n] == buses[kTv][0][0][n]);
+}
+
+// AXSetVoiceSrcRatio as snd_core: 0 to 8 is set, above 8 sets 8 and returns -2, below 0 sets 0
+// and returns -1.
+void test_src_ratio(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    Voice &voice = ax.voices[0];
+    voice.addr = 4000;
+    assert(call(impl_AXSetVoiceSrcRatio, {voice.addr}, 2.0) == 0);
+    assert(voice.ratio == 2.0);
+    assert((int32_t)call(impl_AXSetVoiceSrcRatio, {voice.addr}, -0.5) == -1);
+    assert(voice.ratio == 0.0);
+    assert((int32_t)call(impl_AXSetVoiceSrcRatio, {voice.addr}, 9.0) == -2);
+    assert(voice.ratio == 8.0);
+    assert(call(impl_AXSetVoiceSrcRatio, {voice.addr}, 0.0) == 0);
+    assert(voice.ratio == 0.0);
+    assert(call(impl_AXSetVoiceSrcRatio, {voice.addr}, 8.0) == 0);
+    assert(voice.ratio == 8.0);
+}
+
+void test_drcvs_mode(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    constexpr uint32_t kMode = 0x380;
+    st32(kMode, 0xdeadbeef);
+    assert(call(impl_AXSetDRCVSMode, {2}) == 0);
+    assert(call(impl_AXSetDRCVSMode, {3}) == uint32_t(-13));
+    assert(call(impl_AXGetDRCVSMode, {kMode}) == 0);
+    assert(ld32(kMode) == 2);
+    assert(call(impl_AXSetDRCVSMode, {0}) == 0);
+    assert(call(impl_AXGetDRCVSMode, {kMode}) == 0);
+    assert(ld32(kMode) == 0);
+}
+
+// With every voice taken, AXAcquireVoiceEx takes the oldest voice of the lowest priority below its
+// own and runs the old owner's callbacks with interrupts disabled before handing the voice over.
+void test_voice_steal(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    PPCContext c{};
+    for (uint32_t n = 0; n < kVoiceCount; n++) ax.voices[n].addr = 0x400 + 0x10 * n;
+    // Voices 0 to 2 at priority 5 with Ex callbacks, the rest at priority 20 with plain ones.
+    for (uint32_t n = 0; n < kVoiceCount; n++) {
+        bool ex = n < 3;
+        uint32_t addr = ex ? acquire(&c, 5, 0, kDropCallbackEx, 0x7000 + n) : acquire(&c, 20, kDropCallback, 0, 0x7000 + n);
+        assert(addr == ax.voices[n].addr);
+    }
+    assert(acquire(&c, 5, 0, 0, 0) == 0);
+    assert(g_drops.empty());
+
+    // Voice 0 moves to the head of its list: voice 1 is now the oldest at priority 5.
+    call(impl_AXSetVoicePriority, {ax.voices[0].addr, 5});
+    assert(acquire(&c, 10, 0, kDropCallbackEx, 0x8000) == ax.voices[1].addr);
+    assert(g_drops.size() == 1);
+    DropCall drop = g_drops[0];
+    assert(drop.function == kDropCallbackEx && drop.voice == ax.voices[1].addr);
+    assert(drop.context == 0x7001 && drop.reason == 0 && drop.interrupt_depth == 1);
+    assert(drop.owner_context == 0x7001 && drop.owner_priority == 5);
+    assert(g_interrupt_depth == 0);
+    assert(ax.voices[1].context == 0x8000 && ax.voices[1].priority == 10 && !ax.voices[1].dropping);
+
+    // A plain callback gets only the voice. Freeing the voice from it is ignored.
+    for (uint32_t n : {0u, 1u, 2u}) call(impl_AXSetVoicePriority, {ax.voices[n].addr, 30});
+    g_drops.clear();
+    g_free_in_drop = true;
+    assert(acquire(&c, 25, kDropCallback, 0, 0x9000) == ax.voices[3].addr);
+    g_free_in_drop = false;
+    assert(g_drops.size() == 1 && g_drops[0].function == kDropCallback && g_drops[0].owner_priority == 20);
+    assert(ax.voices[3].acquired && ax.voices[3].context == 0x9000 && ax.voices[3].callback == kDropCallback);
+    g_drops.clear();
+}
+
+// Fills every voice with a running owner at priority 5 (voice 0 the oldest), each playing
+// audible samples, so the next acquire at a higher priority steals voice 0.
+void fill_running_voices(Ax &ax, PPCContext *c) {
+    constexpr uint32_t kData = 3600, kSourceSamples = 200;
+    for (uint32_t n = 0; n < kSourceSamples; n++) st16(kData + 2 * n, 1000);
+    for (uint32_t n = 0; n < kVoiceCount; n++) ax.voices[n].addr = 0x400 + 0x10 * n;
+    for (Voice &voice : ax.voices) {
+        assert(acquire(c, 5, kDropCallback, 0, 0x7000) == voice.addr);
+        voice.running = true;
+        voice.data = kData;
+        voice.end_offset = kSourceSamples - 1;
+        voice.mix[kTv][0][0] = Ramp{1.0f, 0.0f};
+    }
+}
+
+// The old owner's voice is silent while its drop callbacks run: the audio thread keeps mixing
+// meanwhile, since the runtime lock is released.
+void test_stolen_voice_is_silent(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    PPCContext c{};
+    fill_running_voices(ax, &c);
+    for (Voice &voice : ax.voices) voice.mix[kTv][0][0] = Ramp{voice.addr == ax.voices[0].addr ? 1.0f : 0.0f, 0.0f};
+    int mixed_in_callback = 0;
+    g_drop_hook = [&](PPCContext *) {
+        static Bus buses[kDevices][kBuses];
+        memset(buses, 0, sizeof buses);
+        mix_voices(ax, buses, kFrameSamples);
+        for (int n = 0; n < kFrameSamples; n++) mixed_in_callback += buses[kTv][0][0][n] != 0.0f;
+    };
+    assert(acquire(&c, 10, 0, 0, 0x8000) == ax.voices[0].addr);
+    g_drop_hook = nullptr;
+    g_drops.clear();
+    assert(mixed_in_callback == 0);
+    assert(!ax.voices[0].running);
+}
+
+// AXQuit resets the voice while its drop callbacks run and another owner takes it: the first
+// acquire gives up instead of overwriting the new owner.
+void test_stolen_voice_reset_by_quit(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    PPCContext c{};
+    fill_running_voices(ax, &c);
+    uint32_t inner = 0;
+    g_drop_hook = [&](PPCContext *hook) {
+        g_drop_hook = nullptr;
+        impl_AXQuit(hook);
+        inner = acquire(hook, 1, kDropCallback, 0, 0xB000);
+    };
+    assert(acquire(&c, 10, 0, 0, 0x8000) == 0);
+    g_drops.clear();
+    assert(inner == ax.voices[0].addr);
+    assert(ax.voices[0].acquired && ax.voices[0].context == 0xB000 && ax.voices[0].priority == 1);
+}
+
+// A source ratio is limited to 8 like AXSetVoiceSrcRatio: a corrupt 16.16 word would otherwise
+// make the next frame step the source up to 65535 times per output sample.
+void test_src_clamp(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    Voice &voice = ax.voices[0];
+    voice.addr = 4000;
+    st32(100, 0xFFFF0000);
+    st16(104, 0);
+    call(impl_AXSetVoiceSrc, {voice.addr, 100});
+    assert(voice.ratio == 8.0);
+    st32(100, 0x00018000);
+    call(impl_AXSetVoiceSrc, {voice.addr, 100});
+    assert(voice.ratio == 1.5);
+}
+
+// The ADPCM predictor sum exceeds 32 bits with extreme coefficients and history and must clamp.
+void test_adpcm_overflow(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    constexpr uint32_t kData = 3600;
+    // Frame header 0x0F (predictor 0, scale 15), then a byte whose first nibble is 7.
+    st8(kData, 0x0F);
+    st8(kData + 1, 0x70);
+    Voice &voice = ax.voices[0];
+    voice.addr = 4000;
+    voice.acquired = voice.running = true;
+    voice.data = kData;
+    voice.format = kFormatAdpcm;
+    voice.end_offset = 15;
+    voice.current = 2;
+    voice.interpolate = false;
+    voice.pred_scale = 0x0F;
+    voice.coefficients[0] = voice.coefficients[1] = -32768;
+    voice.history[0] = voice.history[1] = -32768;
+    voice.mix[kTv][0][0] = Ramp{1.0f, 0.0f};
+    Bus buses[kDevices][kBuses] = {};
+    mix_voices(ax, buses, 4);
+    assert(buses[kTv][0][0][0] == 32767.0f);
+}
+
+void test_voice_offsets_before_data(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    Voice &voice = ax.voices[0];
+    voice.addr = 4000;
+    voice.acquired = voice.running = true;
+    voice.interpolate = false;
+    constexpr uint32_t data = 3600, earlier = data - 8;
+    voice.data = data;
+    voice.format = kFormatAdpcm;
+    voice.streaming = voice.loop = true;
+    voice.current = voice.end_offset = 15;
+    st8(data + 7, 0x04);
+    st8(earlier + 1, 0x3E);
+    call(impl_AXSetVoiceLoopOffsetEx, {voice.addr, 2, earlier});
+    float out[3];
+    assert(render(voice, out, 3) == 3);
+    assert(out[0] == 4 && out[1] == 3 && out[2] == -2);
+    assert(voice.loop_count == 1);
+    assert(call(impl_AXGetVoiceCurrentOffsetEx, {voice.addr, earlier}) == 4);
+
+    voice.streaming = voice.loop = false;
+    st8(earlier, 1);
+    call(impl_AXSetVoiceCurrentOffsetEx, {voice.addr, 0, earlier});
+    assert(render(voice, out, 2) == 2);
+    assert(out[0] == 6 && out[1] == -4);
+
+    st16(data - 2, 0x127F);
+    st16(data, 0x3400);
+    voice.format = kFormatPcm16;
+    call(impl_AXSetVoiceCurrentOffsetEx, {voice.addr, 0, data - 2});
+    assert(render(voice, out, 2) == 2);
+    assert(out[0] == 0x127F && out[1] == 0x3400);
+    voice.format = kFormatPcm8;
+    call(impl_AXSetVoiceCurrentOffsetEx, {voice.addr, 0, data - 1});
+    call(impl_AXSetVoiceEndOffsetEx, {voice.addr, 0, data - 1});
+    assert(render(voice, out, 2) == 1);
+    assert(out[0] == 0x7F00 && !voice.running);
+}
+
+void test_stream_lifetime(uint8_t *memory) {
+    assert(SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy"));
+    Process process;
+    process.mem = memory;
+    ProcessScope scope(&process);
+    SDL_AudioDeviceID device;
+    SDL_AudioSpec format;
+    {
+        Ax ax;
+        process.locals[0] = &ax;
+        start_stream(ax);
+        assert(ax.stream);
+        device = SDL_GetAudioStreamDevice(ax.stream.get());
+        assert(SDL_GetAudioDeviceFormat(device, &format, nullptr));
+        call(impl_AXQuit, {});
+        assert(!ax.stream && ax.reopen && !SDL_GetAudioDeviceFormat(device, &format, nullptr));
+        start_stream(ax);
+        assert(ax.stream && !ax.playing && !ax.reopen);
+        device = SDL_GetAudioStreamDevice(ax.stream.get());
+        assert(SDL_GetAudioDeviceFormat(device, &format, nullptr));
+    }
+    assert(!SDL_GetAudioDeviceFormat(device, &format, nullptr));
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+}
+
+void test_device_output() {
+    uint8_t memory[16384]{};
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    ax.initialized = ax.started = true;
+    ax.callback_data = 16;
+    ax.post_pointers = 128;
+    ax.silent_channels = 8192;
+    for (int d = 0; d < kDevices; ++d) {
+        ax.dma[d] = 11000 + d * kDmaBytes;
+        ax.bus_pointers[d] = 32 + 32 * d;
+        for (int ch = 0; ch < kChannels[d]; ++ch)
+            ax.bus_samples[d][ch] = 256 + (d * 6 + ch) * 576;
+    }
+    assert(call(impl_AXSetDeviceUpsampleStage, {2, 1}) == UINT32_MAX);
+    assert(!call(impl_AXSetDeviceUpsampleStage, {0, 1}));
+    assert(!call(impl_AXGetDeviceUpsampleStage, {0, 96}) && ld32(96) == 1);
+    assert(!call(impl_AXRegisterDeviceFinalMixCallback, {0, 0x1200}));
+    assert(!call(impl_AXRegisterPostFinalMixCallback, {0x1300}));
+    assert(!call(impl_AXGetPostFinalMixCallback, {96}) && ld32(96) == 0x1300);
+    PPCContext cpu{};
+    Bus buses[kDevices][kBuses]{};
+    OutputBus output[kDevices]{};
+    uint8_t dirty = 0;
+    run_effects(ax, &cpu, buses, output, nullptr, kFrameSamples, &dirty);
+    assert(dirty == 1);
+    assert(output[1][0][0] == 2000);
+    publish_dma(ax, output);
+    assert(call(impl_AI2GetDMAStartAddr, {}) == ax.dma[1]);
+    assert(call(impl_AI2GetDMALength, {}) == kDmaBytes);
+    assert(call(impl_AXGetDeviceFinalOutput, {1, 13000, kDmaBytes - 1, 100}) == uint32_t(-11));
+    assert(call(impl_AXGetDeviceFinalOutput, {1, 13000, kDmaBytes, 100}) == 0);
+    assert(ld16(13000) == 2000 && ld32(100) == 2 && ld32(116) == kDmaBytes);
+}
+
+void test_decode() {
+    constexpr uint32_t hdr = 128, data = 256, out = 320;
+    st32(hdr, 2);
+    st32(hdr + 4, 4);
+    st32(hdr + 16, 2);
+    st32(hdr + 20, 3);
+    st16(data, 0x0178);
+    assert(call(impl_AXDecodeAdpcmData, {data, hdr, 4, out}) == 2);
+    assert(ld16(out) == 14 && int16_t(ld16(out + 2)) == -16);
+    st16(hdr + 12, 1);
+    st16(hdr + 68, 2);
+    assert(call(impl_AXDecodeAdpcmData, {data, hdr, 4, out}) == 4);
+    assert(ld16(out + 4) == 28 && int16_t(ld16(out + 6)) == -32);
+    st32(hdr + 4, 5);
+    assert(!call(impl_AXDecodeAdpcmData, {data, hdr, 4, out}));
+    st16(hdr, kFormatPcm16);
+    st32(hdr + 4, 0);
+    st32(hdr + 8, 8);
+    st32(hdr + 12, 4);
+    st32(hdr + 16, 0x1FFFFFF0);
+    assert(!call(impl_AXCheckVoiceOffsets, {hdr}));
+    st16(hdr, kFormatPcm8);
+    assert(call(impl_AXCheckVoiceOffsets, {hdr}));
+}
+
+// Source samples 10 * k^2 from the data address, in a voice at `ratio` that has not played.
+void play_quadratic(Voice &voice, double ratio) {
+    constexpr uint32_t data = 3600;
+    for (int k = 0; k < 16; k++) st16(data + 2 * k, 10 * k * k);
+    voice.acquired = voice.running = voice.interpolate = true;
+    voice.format = kFormatPcm16;
+    voice.loop = false;
+    voice.data = data;
+    voice.current = 0;
+    voice.end_offset = 15;
+    voice.ratio = ratio;
+    voice.fraction = 1.0;
+    voice.older[0] = voice.older[1] = voice.previous = voice.next = 0;
+}
+
+// The resampler setting changes how a voice at half rate is interpolated: linear takes the midpoints
+// of the samples, and cubic follows their curve (here from the fourth sample, once its window is
+// full), one source sample later.
+void test_resampler(uint8_t *memory) {
+    Process process;
+    process.mem = memory;
+    Ax ax;
+    process.locals[0] = &ax;
+    ProcessScope scope(&process);
+    Voice &voice = ax.voices[0];
+    auto source = [](int k) { return k < 0 ? 0.0f : 10.0f * k * k; };
+    float out[12];
+
+    audio_set_resampler(0);
+    play_quadratic(voice, 0.5);
+    assert(render(voice, out, 12) == 12);
+    for (int j = 0; j < 6; j++) {
+        assert(out[2 * j] == source(j - 1));
+        assert(out[2 * j + 1] == (source(j - 1) + source(j)) / 2);
+    }
+
+    audio_set_resampler(1);
+    play_quadratic(voice, 0.5);
+    assert(render(voice, out, 12) == 12);
+    for (int j = 3; j < 6; j++) {
+        assert(out[2 * j] == source(j - 2));
+        assert(std::fabs(out[2 * j + 1] - 10.0f * (j - 1.5f) * (j - 1.5f)) < 1e-3f);
+    }
+
+    // A voice that asks for no interpolation is not touched by the setting.
+    play_quadratic(voice, 0.5);
+    voice.interpolate = false;
+    assert(render(voice, out, 4) == 4);
+    assert(out[0] == source(0) && out[1] == source(0) && out[2] == source(1) && out[3] == source(1));
+    audio_set_resampler(0);
+}
+
+// The queue holds what it always held at Normal, and less or more at the other levels.
+void test_latency() {
+    audio_set_latency(1);
+    for (int period : {0, 5, 10, 21, 40}) {
+        const int normal = queue_reserve_ms(period);
+        assert(normal == std::max(50, 45 + period));
+        audio_set_latency(0);
+        const int low = queue_reserve_ms(period);
+        audio_set_latency(2);
+        const int high = queue_reserve_ms(period);
+        audio_set_latency(1);
+        assert(low < normal && normal < high);
+    }
+    audio_set_latency(-5);
+    assert(queue_reserve_ms(0) == 25);
+    audio_set_latency(9);
+    assert(queue_reserve_ms(0) == 100);
+    audio_set_latency(1);
+}
+
+// The TV's and the GamePad's left channels, 1000 and 2000, in the stereo the host plays.
+void test_routing() {
+    OutputBus output[kDevices] = {};
+    for (int n = 0; n < kOutputSamples; n++) {
+        output[kTv][0][n] = 1000;
+        output[1][0][n] = 2000;
+    }
+    int16_t mixed[kOutputSamples * 2];
+    const struct { int route, left; } cases[] = {{kRouteBoth, 2121}, {kRouteTv, 1000}, {kRouteDrc, 2000}};
+    for (const auto &c : cases) {
+        audio_set_routing(c.route);
+        fold_down(output, mixed);
+        assert(mixed[0] == c.left && mixed[kOutputSamples * 2 - 2] == c.left);
+    }
+    audio_set_routing(kRouteBoth);
+}
+
+// A name picks the playback device whose name contains it, in any case; anything else is the default.
+void test_output_device() {
+    assert(SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy"));
+    assert(SDL_InitSubSystem(SDL_INIT_AUDIO));
+    int count = 0;
+    SDL_AudioDeviceID *devices = SDL_GetAudioPlaybackDevices(&count);
+    assert(devices && count >= 1);
+    std::string name = SDL_GetAudioDeviceName(devices[0]);
+    assert(name.size() > 4);
+    std::string part = name.substr(1, 4);
+    for (char &letter : part) letter = char(std::toupper((unsigned char)letter));
+    assert(output_device("") == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+    assert(output_device(part) == devices[0]);
+    assert(output_device("no such device") == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+    SDL_free(devices);
+    setenv("RECOMP_AUDIO_OUTPUT", "no such device", 1);
+    std::unique_ptr<SDL_AudioStream, decltype(&SDL_DestroyAudioStream)> stream(open_stream(), SDL_DestroyAudioStream);
+    assert(stream);
+    unsetenv("RECOMP_AUDIO_OUTPUT");
+    stream.reset();
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+}
+
+int main() {
+    uint8_t memory[4096] = {};
+    test_stream_lifetime(memory);
+    ppc_mem = memory;
+    test_decode();
+    test_device_output();
+    memset(memory, 0, sizeof memory);
+    ppc_mem = memory;
+    test_48k_renderer(memory);
+    test_src_ratio(memory);
+    test_drcvs_mode(memory);
+    test_voice_steal(memory);
+    test_stolen_voice_is_silent(memory);
+    test_stolen_voice_reset_by_quit(memory);
+    test_adpcm_overflow(memory);
+    test_voice_offsets_before_data(memory);
+    test_src_clamp(memory);
+    test_resampler(memory);
+    test_latency();
+    test_routing();
+    test_output_device();
+    memset(memory, 0, sizeof memory);
+    ppc_mem = memory;
+    Ax ax;
+    ax.callback_data = 16;
+    ax.bus_pointers[kTv] = 32;
+    ax.aux[kTv][1] = AuxCallback{0x1000, 0x2000, 0.5f};
+    Bus buses[kDevices][kBuses] = {};
+    OutputBus output[kDevices] = {};
+    for (int channel = 0; channel < 6; channel++) {
+        uint32_t buffer = 128 + 576 * channel;
+        ax.bus_samples[kTv][channel] = buffer;
+        st32(ax.bus_pointers[kTv] + 4 * channel, buffer);
+        st32(buffer + 4 * 96, 0x12345678);
+        for (int sample = 0; sample < 96; sample++) {
+            buses[kTv][0][channel][sample] = 50;
+            buses[kTv][1][channel][sample] = 1000;
+            buses[kTv][2][channel][sample] = -100 - 10 * channel - sample;
+        }
+    }
+    PPCContext c{};
+    AuxRms rms;
+    ax.aux[kTv][1].return_volume = 0;
+    run_effects(ax, &c, buses, output, nullptr, kFrameSamples);
+    ax.aux[kTv][1].return_volume = 0.5f;
+    run_effects(ax, &c, buses, output, &rms, kFrameSamples);
+    assert(rms.samples == 6 * 96);
+    assert(rms.changed_squares > rms.returned_squares);
+    for (int channel = 0; channel < 6; channel++) {
+        for (int sample = 0; sample < 96; sample++)
+            assert(buses[kTv][0][channel][sample] == 50 + (200 + 20 * channel + sample) * 0.5f);
+        assert(output[kTv][channel][143] == buses[kTv][0][channel][95]);
+    }
+    puts("audio_test: ok");
+}

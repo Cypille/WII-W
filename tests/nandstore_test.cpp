@@ -1,0 +1,180 @@
+#include "nandstore.h"
+#include <QCoreApplication>
+#include <QDir>
+#include <QEventLoop>
+#include <QFile>
+#include <QProcess>
+#include <QTemporaryDir>
+#include <QUrl>
+#include <cassert>
+
+namespace {
+void write(const QString &path, const QByteArray &data) {
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile file(path);
+    assert(file.open(QIODevice::WriteOnly) && file.write(data) == data.size());
+}
+
+// The archives in the backups folder whose names start with label.
+QStringList archives(const NandStore &store, const QString &label) {
+    return QDir(store.backupsPath()).entryList({label + " *.tar.gz"}, QDir::Files);
+}
+
+QString listing(const QString &archive) {
+    QProcess tar;
+    tar.start("tar", {"-tzf", archive});
+    assert(tar.waitForFinished() && tar.exitCode() == 0);
+    return QString::fromUtf8(tar.readAll());
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    QCoreApplication app(argc, argv);
+
+    assert(NandStore::describeStep("== pull /vol/system/config") == "Pulling /vol/system/config");
+    assert(NandStore::describeStep("== rpxrecomp") == "Building the recompiler");
+    assert(NandStore::describeStep("== nand: checking /a/nand") == "Updating the NAND");
+    assert(NandStore::describeStep("== nand init (/a/nand)") == "Updating the NAND");
+    assert(NandStore::describeStep("== host (/a/host/cafe)") == "Building the runtime");
+    assert(NandStore::describeStep("== menu") == "Building menu");
+    assert(NandStore::describeStep("== chat (skipped: /a/code not in dump)").isEmpty());
+    assert(NandStore::describeStep("   Compiling rpxrecomp v0.1.0").isEmpty());
+
+    QTemporaryDir scratch;
+    assert(scratch.isValid());
+    const QString nand = scratch.path() + "/nand";
+    qunsetenv("RECOMP_MODS_DIR");
+    qputenv("RECOMP_NAND", nand.toUtf8());
+    qputenv("CAFE_REPO", (scratch.path() + "/repo").toUtf8());
+    qputenv("CAFE_DUMPS", (scratch.path() + "/dumps").toUtf8());
+    qputenv("CAFE_DEBUG", (scratch.path() + "/missing").toUtf8());
+    CafeUiHost host{};
+    NandStore::setHost(&host);
+    write(nand + "/nand.json", "{}");
+    write(nand + "/mlc/usr/save/00050000/10101d00/user/80000001/save.dat", "progress");
+    write(nand + "/mlc/usr/save/00050010/1004d100/meta/meta.xml", "<menu/>");
+
+    NandStore store;
+    assert(NandStore::location() == nand && store.exists() && !store.hasDump());
+    assert(store.backupsPath() == scratch.path() + "/backups");
+    assert(store.hasSaves("0005000010101d00") && !store.hasSaves("0005000010101e00") && !store.hasSaves("10101d00"));
+    // Without rpxrecomp, setup.sh, cafe-debug and a dump, none of the commands can run.
+    assert(!store.missingTools().isEmpty() && !store.pullBlocked().isEmpty() && !store.buildBlocked().isEmpty());
+
+    QString message;
+    QEventLoop waiting;
+    QObject::connect(&store, &NandStore::finished, [&](const QString &text) {
+        message = text;
+        waiting.quit();
+    });
+    store.backupSaves("0005000010101e00", "Other");
+    assert(message == "This title has no saves yet" && !store.succeeded() && store.lastJob() == "backup");
+
+    // One title's saves, under a name a file can hold.
+    store.backupSaves("0005000010101d00", "Kart: Deluxe/8");
+    assert(store.busy() && store.job() == "backup");
+    waiting.exec();
+    const QStringList kart = archives(store, "Kart Deluxe8");
+    assert(store.succeeded() && !store.busy() && kart.size() == 1 && message == "Saved to " + kart[0]);
+    const QString one = listing(store.backupsPath() + "/" + kart[0]);
+    assert(one.contains("usr/save/00050000/10101d00/user/80000001/save.dat") && !one.contains("1004d100"));
+
+    // Every title's saves.
+    store.backupSaves();
+    waiting.exec();
+    const QStringList all = archives(store, "All saves");
+    assert(store.succeeded() && all.size() == 1);
+    const QString both = listing(store.backupsPath() + "/" + all[0]);
+    assert(both.contains("usr/save/00050000/10101d00/user/80000001/save.dat") && both.contains("usr/save/00050010/1004d100/meta/meta.xml"));
+
+    // Importing a game installs it, then builds the installed copy. The tool is a script that logs
+    // its arguments and environment.
+    const QString log = scratch.path() + "/tool.log", tool = scratch.path() + "/repo/target/release/rpxrecomp";
+    write(tool, "#!/bin/sh\n"
+                "echo \"$@\" >> " + log.toUtf8() + "\n"
+                "if [ \"$1 $2\" = \"nand install\" ]; then\n"
+                "  [ -d \"$3/code\" ] || { echo \"$3: no app.xml and no title ID in the path\"; exit 1; }\n"
+                "  mkdir -p \"$4/mlc/usr/title/${FAKE_ID%????????}/${FAKE_ID#????????}\"\n"
+                "  echo \"$4: ${FAKE_WORD:-installed} $FAKE_ID (Gambit)\"\n"
+                "else echo \"HOST=$HOST\" >> " + log.toUtf8() + "\n"
+                "  [ -z \"$RPX_PROGRESS\" ] || printf 'rpx-progress: build 4\\nrpx-progress: object\\nrpx-progress: object\\nrpx-progress: link\\n'\n"
+                "fi\n");
+    QFile::setPermissions(tool, QFile::permissions(tool) | QFile::ExeUser);
+    NandStore importer;
+    assert(importer.importBlocked().isEmpty());
+    const QString dump = scratch.path() + "/dump";
+    write(dump + "/code/app.xml", "<app/>");
+    const QString output = QDir::cleanPath(QCoreApplication::applicationDirPath() + "/..");
+    QObject::connect(&importer, &NandStore::finished, [&](const QString &text) {
+        message = text;
+        waiting.quit();
+    });
+
+    int listed = 0;
+    NandStore::onTitlesBuilt = [&] { ++listed; };
+    qputenv("FAKE_ID", "0005000012345600");
+    // The progress lines a build prints reach the popup, and stay out of the logs and the outcome.
+    QStringList progress;
+    QObject::connect(&importer, &NandStore::progressChanged, [&] { progress << importer.progressTitle() + "|" + importer.progressDetail(); });
+    importer.importTitle(QUrl::fromLocalFile(dump).toString());
+    assert(importer.busy() && importer.job() == "import" && importer.step() == "Adding to the NAND");
+    assert(importer.compiling() && importer.progressTitle() == "Adding to the NAND" && importer.progressIndeterminate());
+    waiting.exec();
+    assert(progress.contains("Compiling Gambit|Compiling code, 2 of 4") && progress.last() == "Compiling Gambit|Linking" && importer.progressPercent() == 99 && !importer.compiling());
+    assert(importer.succeeded() && message == "Added Gambit to your library." && !importer.staleBuild() && listed == 1);
+    QFile logged(log);
+    assert(logged.open(QIODevice::ReadOnly));
+    const QStringList lines = QString::fromUtf8(logged.readAll()).split('\n', Qt::SkipEmptyParts);
+    assert(lines.size() == 3 && lines[0] == "nand install " + dump + " " + nand);
+    assert(lines[1] == nand + "/mlc/usr/title/00050000/12345600 -o " + output + "/bundles/0005000012345600 --nand --coreinit all --gx2 real --clean");
+    assert(lines[2] == "HOST=" + QCoreApplication::applicationDirPath());
+
+    importer.importTitle(scratch.path() + "/missing");
+    waiting.exec();
+    assert(!importer.succeeded() && message == "Could not add the title: no app.xml and no title ID in the path");
+
+    // An update rebuilds the installed base game, including its code mods.
+    assert(QDir().mkpath(nand + "/mods"));
+    qputenv("FAKE_ID", "0005000e12345600");
+    importer.importTitle(dump);
+    waiting.exec();
+    assert(importer.succeeded() && listed == 2);
+    const QString build = lines[1] + " --mods-dir " + nand + "/mods";
+    assert(QString::fromUtf8(logged.readAll()).split('\n').contains(build));
+
+    // A title that is already installed is built again, which retries a build that failed. One whose
+    // bundle is loaded needs a restart to use the new build.
+    qputenv("FAKE_ID", "0005000012345600");
+    qputenv("FAKE_WORD", "already installed");
+    NandStore::isListed = [](const QString &id) { return id == "0005000012345600"; };
+    importer.importTitle(dump);
+    waiting.exec();
+    assert(importer.succeeded() && importer.staleBuild() && listed == 3);
+    assert(message == "Rebuilt Gambit. Restart Cafe to use the new build.");
+
+    logged.readAll();
+    importer.rebuildTitle("0005000012345600", "Gambit");
+    assert(importer.busy() && importer.job() == "rebuild" && importer.rebuildingId() == "0005000012345600");
+    importer.rebuildTitle("bad");
+    assert(importer.busy() && !importer.succeeded() && message.contains("busy"));
+    waiting.exec();
+    assert(importer.succeeded() && importer.staleBuild() && listed == 4 && importer.lastJob() == "rebuild");
+    assert(message.contains("Restart Cafe") && QString::fromUtf8(logged.readAll()).startsWith(build + "\n"));
+
+    importer.rebuildTitle("00050000../badid");
+    assert(!importer.busy() && !importer.succeeded() && message.contains("invalid", Qt::CaseInsensitive));
+    importer.rebuildTitle("0005000011111111");
+    assert(!importer.busy() && !importer.succeeded() && message.contains("NAND"));
+    assert(QDir().mkpath(nand + "/mlc/usr/title/00050000/abcdef12"));
+    importer.rebuildTitle("00050000ABCDEF12");
+    assert(importer.rebuildingId() == "00050000abcdef12");
+    waiting.exec();
+    assert(importer.succeeded() && !importer.staleBuild() && listed == 5);
+
+    // Importing a title with no program clears stale rebuildingId from the prior rebuild.
+    qputenv("FAKE_ID", "0005000c12345600");
+    qputenv("FAKE_WORD", "installed");
+    importer.importTitle(dump);
+    waiting.exec();
+    assert(importer.succeeded() && importer.rebuildingId().isEmpty());
+}

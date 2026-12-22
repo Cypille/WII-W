@@ -1,0 +1,138 @@
+# Builds a recompiled program as a shared object, $(APP).so, which the host program (host.mk)
+# runs, and $(APP), a script that runs it. Included from the generated Makefile, which sets RUNTIME
+# and may set APP. With a MinGW CC it builds $(APP).dll for the Windows host instead.
+CC ?= cc
+# Use OPT=-O1 for faster rebuilds at the cost of slower guest execution.
+OPT ?= -O2
+HOST ?= $(abspath $(RUNTIME)/../build/recomp/host)
+TARGET_MACHINE := $(shell $(CC) -dumpmachine)
+WINDOWS := $(findstring mingw,$(TARGET_MACHINE))
+
+# The highest x86-64 level this CPU runs. x86-64-v3 (AVX2, FMA, BMI2) inlines fma and nearbyint and
+# x86-64-v2 inlines nearbyint; libm gives the same results where they are not inlined. Set MARCH to
+# build for another machine; the host refuses a program built for a level its CPU lacks.
+LEVEL_PROBE = p=$$(mktemp) && printf 'int main(void){return !__builtin_cpu_supports("%s");}' $(1) | $(CC) -x c -o $$p - 2>/dev/null && $$p && echo y; rm -f $$p
+ifeq ($(origin MARCH),undefined)
+ifeq ($(findstring aarch64,$(TARGET_MACHINE))$(WINDOWS),aarch64)
+LSE_PROBE := $(shell p=$$(mktemp) && printf '#include <sys/auxv.h>\nint main(void){return !(getauxval(AT_HWCAP) & (1ul << 8));}\n' | \
+	$(CC) -x c -o $$p - 2>/dev/null && $$p 2>/dev/null && echo y; rm -f $$p)
+MARCH := -march=armv8-a$(if $(LSE_PROBE),+lse)
+else ifneq ($(findstring x86_64,$(TARGET_MACHINE)),x86_64)
+# Other architectures build for the compiler's default target.
+MARCH :=
+else ifdef WINDOWS
+# The probe cannot run a Windows program.
+MARCH := -march=x86-64
+else
+MARCH := $(if $(shell $(call LEVEL_PROBE,x86-64-v3)),-march=x86-64-v3,$(if $(shell $(call LEVEL_PROBE,x86-64-v2)),-march=x86-64-v2,-march=x86-64))
+endif
+endif
+
+ifdef WINDOWS
+# Windows loads DLLs at their preferred bases, which MinGW puts between 4 and 16 GiB, where the guest
+# address spaces are on Linux: there they sit 1 TiB higher. arm.h does the same for IOSU's.
+GUEST_BASE = ($(MEM_BASE)ull + 0x10000000000ull)
+else
+GUEST_BASE = $(MEM_BASE)ull
+endif
+
+# Hidden symbols keep the code table and calls between functions free of GOT and PLT indirection.
+# -fno-math-errno inlines sqrt. -frounding-math keeps the compiler from turning -fma(a, b, -c) into
+# vfnmadd, which rounds after the negation and differs under fesetround upward or downward. Never add
+# -ffast-math, -fno-signed-zeros, -ffinite-math-only or -ffp-contract=fast: they change guest-visible
+# results. -Wp,-U_FORTIFY_SOURCE undoes the -D that the Nix cc wrapper appends after these flags,
+# which slows the generated code by about 20%.
+CFLAGS := $(OPT) $(MARCH) -std=gnu2x -fno-strict-aliasing -fwrapv -ffp-contract=off -fno-math-errno \
+	-frounding-math -Wp,-U_FORTIFY_SOURCE -w -fPIC -fvisibility=hidden -DPPC_MEM_BASE='$(GUEST_BASE)' \
+	-I$(RUNTIME) -I.
+
+# Profile-guided builds with GCC, per title (docs/usage.md): PGO=generate builds a program that
+# writes .gcda profiles beside its objects when it exits normally, and PGO=use rebuilds from them.
+# Both use link-time optimization, so the link takes the flags too. Rebuild with make -B when PGO
+# changes: objects do not depend on it.
+ifdef PGO
+ifneq ($(PGO),$(filter generate use,$(firstword $(PGO))))
+$(error PGO must be generate or use)
+endif
+PGO_GCC := $(shell printf '\043if defined __GNUC__ && !defined __clang__\ngcc\n\043endif\n' | $(CC) -E -P -x c - 2>/dev/null)
+ifneq ($(strip $(PGO_GCC)),gcc)
+$(error PGO needs GCC)
+endif
+ifeq ($(findstring linux,$(TARGET_MACHINE)),)
+$(error PGO builds Linux bundles only)
+endif
+PGO_FLAGS_generate := -fprofile-generate -fprofile-update=prefer-atomic
+PGO_FLAGS_use := -fprofile-use -fprofile-correction
+PGO_FLAGS := -flto=auto $(PGO_FLAGS_$(PGO))
+CFLAGS += $(PGO_FLAGS)
+PGO_LINK := $(OPT) $(PGO_FLAGS)
+endif
+
+OBJECTS := $(CODE:.c=.o) recomp_tables.o recomp_image.o
+
+# Cafe sets RPX_PROGRESS to follow a build: one line when make starts, one per object and one at the link.
+RPX_PROGRESS_LINE = $(if $(RPX_PROGRESS),@echo 'rpx-progress: $(1)')
+ifneq ($(RPX_PROGRESS),)
+ifeq ($(filter clean clean-intermediates,$(MAKECMDGOALS)),)
+$(info rpx-progress: build $(words $(OBJECTS)))
+endif
+endif
+
+APP ?= app
+
+# Never delete files make considers intermediate: on 2026-11-28 a build removed two runtime sources.
+.SECONDARY:
+
+.PHONY: all host FORCE
+ifdef WINDOWS
+all: $(APP).dll host
+host: $(HOST)/libcafe.dll.a
+
+# host.mk writes it with cafe.exe. Make checks its time after the recipe, so a DLL relinks only when
+# it changed.
+$(HOST)/libcafe.dll.a: FORCE
+	$(MAKE) -f $(RUNTIME)/host.mk RUNTIME=$(RUNTIME) HOST=$(HOST)
+else
+all: $(APP) $(APP).so host
+
+host:
+	$(MAKE) -f $(RUNTIME)/host.mk RUNTIME=$(RUNTIME) HOST=$(HOST)
+endif
+
+$(APP).so: $(OBJECTS) $(RUNTIME)/recomp.mk
+	$(call RPX_PROGRESS_LINE,link)
+	$(CC) $(PGO_LINK) -shared -Wl,-z,now -Wl,-Bsymbolic -o $@ $(OBJECTS) -lm
+	@$(RPX_RECORD)
+
+# A DLL resolves every symbol when it is linked: the runtime's come from cafe.exe's import library.
+$(APP).dll: $(OBJECTS) $(RUNTIME)/recomp.mk $(HOST)/libcafe.dll.a
+	$(CC) -shared -o $@ $(OBJECTS) $(HOST)/libcafe.dll.a $(LDFLAGS)
+	@$(RPX_RECORD)
+
+$(APP): $(APP).so
+	printf '#!/bin/sh\nexec %s "$$(dirname "$$0")/%s" "$$@"\n' '$(HOST)/cafe' '$(notdir $(APP)).so' >$@
+	chmod +x $@
+	@$(RPX_RECORD)
+
+# The Makefile holds MEM_BASE, which the code is compiled with.
+%.o: %.c recomp_funcs.h $(RUNTIME)/ppc.h $(RUNTIME)/recomp_abi.h $(RUNTIME)/recomp.mk Makefile
+	$(CC) $(CFLAGS) -c -o $@ $<
+	@$(RPX_RECORD)
+	$(call RPX_PROGRESS_LINE,object)
+
+ifeq ($(PGO),use)
+# Without a profile GCC builds an ordinary LTO program, silently under -w.
+$(OBJECTS): | pgo-profile
+.PHONY: pgo-profile
+pgo-profile:
+	@ls *.gcda >/dev/null 2>&1 || { echo 'PGO=use: no .gcda profile here; build with PGO=generate and run the title first' >&2; exit 1; }
+endif
+
+recomp_image.o: recomp_image.S $(BLOBS)
+	$(CC) -c -o $@ $<
+	@$(RPX_RECORD)
+	$(call RPX_PROGRESS_LINE,object)
+
+.PHONY: clean-intermediates
+clean-intermediates:
+	@$(call RPX_CLEAN,$(CODE) $(BLOBS) $(OBJECTS) recomp_tables.c recomp_image.S recomp_funcs.h Makefile)
