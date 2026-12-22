@@ -1,148 +1,61 @@
 <div align="center">
 
-# rpxrecomp
+# Wii W
 
-A static recompiler and host runtime that runs Wii U software on a PC.
+**A Linux runtime and guided setup workflow for running the Wii U system environment from your own console dump.**
 
-[![License: GPL v2+](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
-![Platform: Linux](https://img.shields.io/badge/PC-Linux%20x86__64-informational)
-![Status: experimental](https://img.shields.io/badge/status-experimental-orange)
+![Status](https://img.shields.io/badge/status-alpha%200.8-orange)
+![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-blue)
+![License](https://img.shields.io/badge/license-GPL--2.0--or--later-green)
 
 </div>
 
-rpxrecomp translates the PowerPC code of Wii U RPX executables to C and links it against a host
-runtime that implements the Cafe OS libraries the program imports. The result is a native x86_64
-shared object that the host program `cafe` loads and runs. Rendering uses Vulkan. The title
-library, settings and game windows are Qt Quick, and SDL3 handles controllers and audio.
+> **Disclaimer:** This repository contains **no Nintendo files, firmware, keys, or NAND dumps**. You must provide your own console dump to use Wii W.
 
-The console's own software is recompiled too: `root`, the HOME Menu, the system applets and the ARM
-processes of IOSU (`MCP`, `ACP`, `FPD` and `AUXIL`). They run on host stand-ins for the PowerPC and
-IOSU kernels, so a title boots and launches other titles the way it does on the console.
+---
 
-## Status
+## Overview
 
-Experimental.
+**Wii W** builds on top of `rpxrecomp` to provide a complete, guided Linux experience for running the Wii U Menu and system applications locally using your own NAND dump.
 
-- **Running:** the HOME Menu and several system applets. Other titles may not.
-- **Not supported:** Nintendo Network services, though titles can reach the internet through the host.
-- **Known gaps:** the [limits](docs/internals.md#limits) list what is known to be missing.
-- **Host:** Linux x86_64 is the supported host. Cafe and the bundles also cross-compile for Windows and run
-  under Wine, but that port is less complete ([host platforms](docs/internals.md#host-platforms)).
+## What's Working (Alpha 0.8)
 
-## Features
+* **Guided first-run setup (`scripts/wiiw-setup.py`)**
+  * Uses `zenity` dialogs when available, with a `--cli` terminal fallback.
+  * Automatically detects your console region from the OS title ID, validates found/missing titles, `fw.img`, and `otp.bin`.
+  * Safely copies your NAND into `~/.local/share/wiiw/nand` (your original dump is only read, never modified) and saves settings to `~/.config/wiiw/config.json`.
+  * Subsequent launches skip the wizard and boot straight into the Wii U Menu (use `--setup` to reopen it anytime).
+* **Universal backend setup (`scripts/setup-universal.sh`)**
+  * Region-agnostic title detection by RPX name.
+  * Supports `minimal` (Menu, System Settings, Mii Maker) and `full` (all 12 working system apps) modes.
+* **Full `Menu → System Settings → Quit (B) → Menu` round-trip**
+  * Verified on Linux (~6 s launch, ~3 s return).
+* **Repeat `102-2402` dialog suppression on return**
+  * Initial coldboot keeps standard boot dialogs intact; returning from a title to the Menu automatically dismisses the `102-2402` ErrEula dialog.
+* **12 / 14 system apps booting**
+  * Working: `menu`, `mii`, `set`, `pci`, `usersettings`, `activitylog`, `notif`, `safe`, `frd`, `dlmgr`, `eshop`, `milverse`.
 
-- A recompiler for PowerPC (Espresso, with paired singles) and for the ARM and Thumb code of IOSU.
-  It finds functions and jump tables in RPX files that carry no symbols.
-- A host runtime for coreinit, GX2, audio, input, the file system and the IOS device layer.
-- A real GX2 mode, in which GX2 and the GPU driver's AddrLib run as recompiled code and the hardware's
-  command packets go to a Latte command processor and a Vulkan renderer.
-- A shader translator from Latte to SPIR-V, through GLSL and shaderc or by direct emission, with a
-  pipeline cache on disk.
-- A virtual NAND that holds the storage of every title, built from your dump with `rpxrecomp nand`.
-- Cafe, the Qt Quick front end: a title library, a NAND page, a log viewer and settings for the
-  display, graphics, audio, controls, console and engine. Graphics settings include internal
-  resolution up to 4x, anisotropic filtering, scaling filters, FXAA, sharpening, color correction and
-  an optional HDR output.
-- Controller support through SDL3, with GamePad motion from a controller's gyro, the mouse or a stick.
-- Crash reports with guest and host call stacks, registers and thread states.
+## Quick Start
 
-## Contributing
+1. **Clone the repository**
+   ```bash
+   git clone [https://github.com/Cypille/WII-W.git](https://github.com/Cypille/WII-W.git)
+   cd WII-W
 
-- All changes go through pull requests to `main`. Start with a [topic branch](CONTRIBUTING.md#start-a-branch)
-  and keep each PR focused on one change.
-- You can work on the recompiler and run the core tests without a Wii U, a dump or a GPU.
-  - **Needs:** Linux x86_64 with current Rust, GCC 15 or newer, G++, GNU Make, binutils and Python 3 with Pillow.
-  - **Run:** `make test-core`. If you use Nix, run `make shell` first to get the tools.
-- The [contributor guide](CONTRIBUTING.md) maps changes to tests and explains how to report a
-  problem.
-- The [source layout](docs/internals.md#layout) is a good place to start reading the code.
+## Project Roadmap & Progress
 
-## Quick start
+### Completed
+- [x] Base runtime setup & PowerPC-to-C recompilation via `rpxrecomp`
+- [x] Region-agnostic title detection and universal setup script (`scripts/setup-universal.sh`)
+- [x] Guided first-run wizard (`scripts/wiiw-setup.py`) with `zenity` GUI and `--cli` fallback
+- [x] Safe NAND copy to `~/.local/share/wiiw/nand` (read-only on original dump)
+- [x] Full `Menu → System Settings → Quit (B) → Menu` round-trip
+- [x] Automatic dismissal of repeat `102-2402` ErrEula dialog on return to Menu
+- [x] 12 / 14 system apps booting
+- [x] First public pre-release (**Alpha 0.8**)
 
-You need:
-
-- a Linux x86_64 PC with a Vulkan 1.2 GPU or newer
-- [Nix](https://nixos.org/download/), whose dev shell supplies every dependency
-- a system dump from your own Wii U (`storage_mlc01/` and `system/`)
-- the decrypted `fw.img` body from the same console (`scripts/wiiw-setup.py` makes it from
-  `fw.img` and `otp.bin`)
-
-The first-run wizard does the steps below for you:
-
-```sh
-scripts/wiiw-setup.py
-```
-
-Or do them by hand:
-
-```sh
-# Put the dump in build/dumps/console and the firmware body in build/dumps/fw/fw-body.bin
-
-# Build everything from the dump. This also creates the virtual NAND if it is missing.
-make system
-
-# Open the library and choose a title
-make run
-```
-
-Select a title and press Return or controller A. Escape or the controller's Guide button opens the
-menu during play.
-
-### First-run setup wizard
-
-`scripts/wiiw-setup.py` prepares everything from a dump and boots the Menu. On first run it asks
-for the dump (and `fw.img`/`otp.bin` if they are not inside it), validates them, detects the
-console region, lets you pick `minimal` (Menu + HOME Menu + Mii Maker + Settings) or `full`, runs
-`scripts/setup-universal.sh`, saves the choice in `~/.config/wiiw/config.json` and starts the Menu.
-
-```sh
-scripts/wiiw-setup.py                   # first run, or boot directly when configured
-scripts/wiiw-setup.py --setup           # reopen the wizard (new dump or mode)
-scripts/wiiw-setup.py --dry-run --cli   # show what would happen, build nothing
-```
-
-It uses zenity dialogs when available and the terminal otherwise. The dump is never written: the
-NAND is copied once to `~/.local/share/wiiw/nand`, and the bundles are built into `build/recomp`.
-
-To run a single title or drive the recompiler by hand, see [Building and running](docs/usage.md).
-
-## Documentation
-
-| | |
-|---|---|
-| [Architecture](docs/architecture.md) | Which parts of the Wii U software run as recompiled code and which the host implements |
-| [Building and running](docs/usage.md) | Inputs, make targets, bundles, the `rpxrecomp` options and Windows builds |
-| [System boot](docs/system.md) | Recompiled coreinit, root, the HOME Menu and how titles launch |
-| [Graphics](docs/graphics.md) | GX2 modes, the Vulkan renderer, picture settings, the pipeline cache and graphics tests |
-| [Runtime reference](docs/runtime.md) | Virtual NAND, crash reports, tracing, environment variables, window and input, IOSU processes |
-| [Title compatibility](docs/titles.md) | Which titles run, their status and known faults |
-| [Internals and limits](docs/internals.md) | Source layout, instruction semantics, known limits and host platforms |
-| [Forced MSAA](docs/msaa-investigation.md) | A study of forcing MSAA on guest render targets, which is not implemented |
-
-## Testing
-
-GitHub Actions runs `make test-core` on pull requests. For the full suite, run
-
-```sh
-make test
-```
-
-- **Runs:** the Rust, C++ and Vulkan tests.
-- **Needs:** a Vulkan driver but no dump. Tests that read a dump skip themselves when it is absent.
-- **See also:** the renderer regression gate and the PowerPC instruction harness are described in
-  [Graphics](docs/graphics.md#tests).
-
-## Legal
-
-- This repository holds only original source code. It has no Nintendo code, firmware, keys or dumps.
-- You dump the files from your own console and build locally.
-- The recompiled output is derived from your dump, so do not redistribute it.
-
-rpxrecomp is not affiliated with or endorsed by Nintendo.
-
-## License
-
-Copyright (C) 2026 the rpxrecomp authors. Licensed under GPL-2.0-or-later, either version 2 of
-the License or, at your option, any later version. See [LICENSE](LICENSE).
-
-AI tools were involved in development.
+### Next Steps
+- [ ] Boot the remaining 2 / 14 system apps
+- [ ] Improve performance, compatibility, and stability across setups
+- [ ] Add more configuration options to the setup wizard
+- [ ] Package prebuilt binaries / easier Linux distribution
